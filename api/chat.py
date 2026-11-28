@@ -130,10 +130,10 @@ _EN_NEWS_MAP = (
     # Whereabouts of public figures: an Urdu name query returns thin /
     # confused Tavily results (it once matched a random namesake on
     # LinkedIn), so map the top names to English 'whereabouts' queries.
-    ("عمران خان", "Imran Khan whereabouts current"),
-    ("نواز شریف", "Nawaz Sharif whereabouts current"),
-    ("مریم نواز", "Maryam Nawaz current"),
-    ("بلاول بھٹو", "Bilawal Bhutto current"),
+    ("عمران خان", "Imran Khan whereabouts current 2026"),
+    ("نواز شریف", "Nawaz Sharif whereabouts current 2026"),
+    ("مریم نواز", "Maryam Nawaz current 2026"),
+    ("بلاول بھٹو", "Bilawal Bhutto current 2026"),
 )
 
 GROUNDING_BUDGET = 5.0  # seconds, total, for all live lookups
