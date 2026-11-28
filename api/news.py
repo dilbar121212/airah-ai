@@ -14,8 +14,9 @@ returned with translated:false - never invented.
 Google Trends: the public daily-trends RSS feed
 (trends.google.com/trendingsearches/daily/rss) and the dailytrends API
 both return 404 as of 27 Nov 2026 - Google has retired them. The endpoint
-still tries them and, when they fail, returns trends_available:false with
-an honest message instead of fabricated trends.
+still tries them first; when they fail it falls back to the top Google
+News stories for the region, so the Trends tab shows genuinely trending
+stories instead of an error (never fabricated trends).
 
 Only the Python standard library is used. Responses carry
 Cache-Control s-maxage=600 so Vercel caches them for 10 minutes, and a
@@ -421,6 +422,23 @@ def fetch_trends(geo):
                     return True, trends[:10], ""
             except Exception:
                 continue
+    # Google closed both public Trends feeds (404/dead). Fall back to the
+    # top Google News stories for the region, so the Trends tab still shows
+    # genuinely trending stories instead of an error.
+    try:
+        lang = "en-PK" if geo == "PK" else "en-US"
+        rss = ("https://news.google.com/rss?hl=" + lang
+               + "&gl=" + geo + "&ceid=" + geo + ":" + lang)
+        trends = []
+        for it in parse_rss(fetch_text(rss, timeout=20)):
+            trends.append({"title": it["title"], "link": it["link"], "time": it["time"]})
+        if trends:
+            return True, trends[:10], (
+                "Google Trends ka feed Google ne band kar diya hai — "
+                "ye aaj ki sab se zyada parhi jaane wali khabrein hain."
+            )
+    except Exception:
+        pass
     return (
         False,
         [],

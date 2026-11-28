@@ -82,7 +82,8 @@ NEEDS_CURRENT_RE = re.compile(
     r"prime minister|president|who is|"
     r"\bnow\b|\bpm\b|\b2025\b|\b2026\b|"
     r"abhi|aaj|taaza|taza|wazir|sadar|qeemat|khabar|khabrein|mausam|"
-    r"موجودہ|ابھی|آج|تازہ|وزیراعظم|وزیر اعظم|صدر|قیمت|ریٹ|خبر|موسم|کون ہے",
+    r"mojooda|maujooda|moujooda|"
+    r"موجود|پی ایم|وزیر|پرائم منسٹر|حالیہ|ابھی|آج|تازہ|وزیراعظم|وزیر اعظم|صدر|قیمت|ریٹ|خبر|موسم|کون ہے",
     re.IGNORECASE,
 )
 
@@ -91,6 +92,8 @@ NEEDS_CURRENT_RE = re.compile(
 _EN_NEWS_MAP = (
     ("وزیراعظم", "Prime Minister of Pakistan"),
     ("وزیر اعظم", "Prime Minister of Pakistan"),
+    ("پی ایم", "Prime Minister of Pakistan"),
+    ("پرائم منسٹر", "Prime Minister of Pakistan"),
     ("صدر", "President of Pakistan"),
     ("سونا", "gold price Pakistan"),
     ("ڈالر", "dollar rate Pakistan"),
@@ -98,6 +101,12 @@ _EN_NEWS_MAP = (
     ("موسم", "Pakistan weather"),
     ("کرکٹ", "Pakistan cricket"),
     ("الیکشن", "Pakistan election"),
+    ("خبر", "Pakistan news"),
+    ("khabar", "Pakistan news"),
+    ("khabrein", "Pakistan news"),
+    ("khabren", "Pakistan news"),
+    ("sona", "gold price Pakistan"),
+    ("sone", "gold price Pakistan"),
     ("wazir-e-azam", "Prime Minister of Pakistan"),
     ("wazireazam", "Prime Minister of Pakistan"),
     ("wazir azam", "Prime Minister of Pakistan"),
@@ -127,7 +136,7 @@ def _search_query(message):
         r"mujhe", r"batao", r"bata", r"yeh", r"\bye\b", r"\bhai\b", r"\bkya\b",
         r"kon hai", r"kaun hai",
         r"مجھے", r"یہ", r"بتاؤ", r"بتائو", r"کون ہے", r"کیا ہے", r"\bہے\b",
-        r"کہ", r"\?", r"؟",
+        r"کہ", r"\bوہ\b", r"\bنام\b", r"\?", r"؟",
     ):
         q = re.sub(pat, " ", q, flags=re.IGNORECASE)
     q = re.sub(r"\s+", " ", q).strip()
@@ -138,8 +147,13 @@ def _news_snippets(query, deadline):
     """Top Google News RSS items (free, no key). Returns
     [(title, snippet, pubDate)] — [] on any failure."""
     q = urllib.parse.quote_plus(query[:200])
-    url = ("https://news.google.com/rss/search?q=" + q
-           + "&hl=en-PK&gl=PK&ceid=PK:en")
+    if query.strip().lower() == "pakistan news":
+        # Generic 'latest news' request: the search feed ranks by relevance
+        # and can surface years-old items, so use the top-stories feed.
+        url = "https://news.google.com/rss?hl=en-PK&gl=PK&ceid=PK:en"
+    else:
+        url = ("https://news.google.com/rss/search?q=" + q
+               + "&hl=en-PK&gl=PK&ceid=PK:en")
     try:
         data = _fetch_text(url, _time_left(deadline), USER_AGENT)
         root = ET.fromstring(data)
@@ -162,7 +176,12 @@ def _news_snippets(query, deadline):
 def _english_news_query(message):
     low = message.lower()
     for key, eng in _EN_NEWS_MAP:
-        if key.lower() in low:
+        if re.search(r"[\u0600-\u06FF]", key):
+            # Urdu-script key: plain substring match.
+            if key.lower() in low:
+                return eng
+        elif re.search(r"\b" + re.escape(key.lower()) + r"\b", low):
+            # Latin key: whole-word match (so 'sona' never fires on 'persona').
             return eng
     return None
 
@@ -202,11 +221,13 @@ def _grounding_block(message):
     deadline = time.time() + GROUNDING_BUDGET
     lines = []
     query = _search_query(message)
-    news = _news_snippets(query, deadline)
-    if not news:
-        eng = _english_news_query(message)
-        if eng:
-            news = _news_snippets(eng, deadline)
+    # A mapped English query is tried FIRST when one matches: Google News
+    # RSS returns junk/old items for Urdu-script queries instead of zero,
+    # so a 'retry only on zero' rule would keep the junk.
+    eng = _english_news_query(message)
+    news = _news_snippets(eng, deadline) if eng else _news_snippets(query, deadline)
+    if not news and eng:
+        news = _news_snippets(query, deadline)
     for title, desc, pub in news[:4]:
         lines.append("- (News, %s) %s — %s" % (pub, title, desc))
     if time.time() < deadline:
