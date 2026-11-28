@@ -419,9 +419,19 @@ class handler(BaseHTTPRequestHandler):
                 # Even without live search, the model should know what day
                 # it is — otherwise it falls back to its 2024 cutoff line.
                 system += "\n\n[Today is " + _today_pk() + " (Pakistan time).]"
+            # When live results are present, drop the model's own earlier
+            # turns from the history sent to the LLM: a stale/wrong
+            # assistant answer in history anchors the reply and beats the
+            # live results (observed live: a Kakar answer already in the
+            # chat made the model repeat Kakar even with Shehbaz Sharif
+            # in the grounding block, and even after the user corrected
+            # it). User turns stay, so follow-ups keep their referent.
+            hist_for_llm = hist
+            if ground:
+                hist_for_llm = [m for m in hist if m["role"] != "assistant"]
             messages = (
                 [{"role": "system", "content": system}]
-                + hist
+                + hist_for_llm
                 + [{"role": "user", "content": message}]
             )
             payload = json.dumps(
