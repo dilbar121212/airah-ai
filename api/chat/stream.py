@@ -84,7 +84,8 @@ NEEDS_CURRENT_RE = re.compile(
     r"\bnow\b|\bpm\b|\b2025\b|\b2026\b|"
     r"abhi|aaj|taaza|taza|wazir|sadar|qeemat|khabar|khabrein|mausam|"
     r"mojooda|maujooda|moujooda|"
-    r"موجود|پی ایم|وزیر|پرائم منسٹر|حالیہ|ابھی|آج|تازہ|وزیراعظم|وزیر اعظم|صدر|قیمت|ریٹ|خبر|موسم|کون ہے",
+    r"is waqt|iss waqt|filhal|"
+    r"موجود|پی ایم|وزیر|پرائم منسٹر|حالیہ|ابھی|آج|تازہ|وزیراعظم|وزیر اعظم|صدر|قیمت|ریٹ|خبر|موسم|کون ہے|اس وقت|فی الحال",
     re.IGNORECASE,
 )
 
@@ -129,14 +130,19 @@ TAVILY_URL = "https://api.tavily.com/search"
 def _tavily_snippets(query, key, deadline):
     """Live results from the Tavily Search API (free Researcher plan:
     1,000 credits/month, no card; basic search = 1 credit). Returns
-    [(title, snippet, date)] — [] on any failure (bad key, no credits,
-    timeout), so the caller falls back to the free RSS sources."""
+    (answer, [(title, snippet, date)]) — ('', []) on any failure (bad
+    key, no credits, timeout), so the caller falls back to the free RSS
+    sources. `answer` is Tavily's generated direct answer to the query
+    (e.g. 'As of today, 2026-11-28, the Prime Minister of Pakistan is
+    Shehbaz Sharif.') — it settles the question in one sentence, which
+    is what the model needs when the user's message names two different
+    people and the snippets alone are too thin to adjudicate."""
     body = json.dumps(
         {
             "query": query[:300],
             "search_depth": "basic",
             "max_results": 5,
-            "include_answer": False,
+            "include_answer": True,
         }
     ).encode("utf-8")
     req = urllib.request.Request(
@@ -152,7 +158,8 @@ def _tavily_snippets(query, key, deadline):
         with urllib.request.urlopen(req, timeout=_time_left(deadline)) as resp:
             data = json.loads(resp.read())
     except Exception:
-        return []
+        return "", []
+    answer = (data.get("answer") or "").strip()
     out = []
     for r in (data.get("results") or [])[:4]:
         title = (r.get("title") or "").strip()
@@ -161,7 +168,7 @@ def _tavily_snippets(query, key, deadline):
             continue
         pub = (r.get("published_date") or "").strip()[:10]
         out.append((title, content[:300], pub))
-    return out
+    return answer[:600], out
 
 
 def _fetch_text(url, timeout, ua):
@@ -266,8 +273,11 @@ def _today_pk():
 
 
 def _grounding_block(message, history=None):
-    """Fresh-context block for the system prompt, or '' when the question
-    needs no grounding or every source failed.
+    """Fresh-context block for the system prompt + the primary source
+    that supplied it, as (block, source) — ('', 'none') when the
+    question needs no grounding or every source failed. `source` is
+    one of 'tavily' | 'news' | 'wiki' | 'none'; /api/chat returns it
+    as `grounding_source` so a live test can prove which source ran.
 
     `history` is the cleaned conversation history (list of {role, content}).
     A follow-up ('us ka data hai?', 'aur batao', 'last wala sawal') that
@@ -288,44 +298,70 @@ def _grounding_block(message, history=None):
                 query = text
                 break
     if not query:
-        return ""
+        return "", "none"
     deadline = time.time() + GROUNDING_BUDGET
     lines = []
+    source = "none"
     search_q = _search_query(query)
-    # 1. Tavily first when its key is set (best snippets, 1 free credit per
-    #    search). Any failure falls through to the free RSS sources.
+    # The query sent to Tavily MUST be English: an Urdu-script query
+    # returns thin Urdu results, and Tavily's generated `answer` is
+    # what settles two-name questions. Use the mapped English query
+    # when one matches; otherwise append 'current 2026' to an Urdu
+    # query so Tavily biases to up-to-date results.
+    eng = _english_news_query(query)
+    tavily_q = eng if eng else search_q
+    if not eng and re.search(r"[\u0600-\u06FF]", search_q):
+        tavily_q = search_q + " current 2026"
+    # 1. Tavily first when its key is set (direct answer + best
+    #    snippets, 1 free credit per search). Any failure falls through
+    #    to the free RSS sources.
     tavily_key = os.environ.get("TAVILY_API_KEY", "").strip()
-    tavily = _tavily_snippets(search_q, tavily_key, deadline) if tavily_key else []
+    tavily_answer, tavily = (
+        _tavily_snippets(tavily_q, tavily_key, deadline)
+        if tavily_key
+        else ("", [])
+    )
+    if tavily_answer:
+        lines.append("- (Tavily direct answer) " + tavily_answer)
     for title, desc, pub in tavily[:4]:
         lines.append("- (Tavily, %s) %s — %s" % (pub or "live", title, desc))
+    if lines:
+        source = "tavily"
     if not lines:
         # 2. Free Google News RSS (no key needed).
         # A mapped English query is tried FIRST when one matches: Google News
         # RSS returns junk/old items for Urdu-script queries instead of zero,
         # so a 'retry only on zero' rule would keep the junk.
-        eng = _english_news_query(query)
         news = _news_snippets(eng, deadline) if eng else _news_snippets(search_q, deadline)
         if not news and eng:
             news = _news_snippets(search_q, deadline)
         for title, desc, pub in news[:4]:
             lines.append("- (News, %s) %s — %s" % (pub, title, desc))
+        if lines:
+            source = "news"
     if time.time() < deadline:
         for title, extract in _wiki_snippets(search_q, deadline)[:1]:
             lines.append("- (Wikipedia: %s) %s" % (title, extract))
+            if source == "none":
+                source = "wiki"
     if not lines:
-        return ""
+        return "", "none"
     return (
-        "\n\n[LIVE CONTEXT — today is " + _today_pk() + " (Pakistan time).\n"
-        "Answer strictly from the provided live search results. "
-        "Never say your knowledge is limited to 2024. "
-        "If the conversation history says something different, trust these "
-        "live results — the history may contain an old or wrong answer. "
-        "Correct it, do not repeat it. "
-        "Write personal names in Urdu script using their standard Pakistani "
-        "spelling (e.g. Shehbaz Sharif = شہباز شریف, Asif Ali Zardari = "
-        "آصف علی زرداری). "
-        "If the results conflict, prefer the most recent dated item.\n"
-        + "\n".join(lines) + "]"
+        (
+            "\n\n[LIVE CONTEXT — today is " + _today_pk() + " (Pakistan time).\n"
+            "Always trust the provided live web search results over your "
+            "training data. "
+            "Never say your knowledge is limited to 2024. "
+            "If the conversation history says something different, trust these "
+            "live results — the history may contain an old or wrong answer. "
+            "Correct it, do not repeat it. "
+            "Write personal names in Urdu script using their standard Pakistani "
+            "spelling (e.g. Shehbaz Sharif = شہباز شریف, Asif Ali Zardari = "
+            "آصف علی زرداری). "
+            "If the results conflict, prefer the most recent dated item.\n"
+            + "\n".join(lines) + "]"
+        ),
+        source,
     )
 
 
@@ -412,7 +448,7 @@ class handler(BaseHTTPRequestHandler):
 
             system = data.get("system") or DEFAULT_SYSTEM
             hist = clean_history(data.get("history"))
-            ground = _grounding_block(message, hist)
+            ground, _ = _grounding_block(message, hist)
             if ground:
                 system += ground
             else:
@@ -456,14 +492,25 @@ class handler(BaseHTTPRequestHandler):
                 },
                 method="POST",
             )
-            try:
-                resp = urllib.request.urlopen(req, timeout=60)
-            except urllib.error.HTTPError as e:
+            # Groq's gpt-oss model sometimes answers a plain chat call
+            # with a tool call instead of text ('Tool choice is none, but
+            # model called a tool', HTTP 400) — retry once; the retry
+            # almost always returns a normal stream.
+            resp = None
+            detail = None
+            for _attempt in range(2):
                 try:
-                    err = json.loads(e.read())
-                    detail = err.get("error", {}).get("message", str(e))
-                except Exception:
-                    detail = str(e)
+                    resp = urllib.request.urlopen(req, timeout=60)
+                    break
+                except urllib.error.HTTPError as e:
+                    try:
+                        err = json.loads(e.read())
+                        detail = err.get("error", {}).get("message", str(e))
+                    except Exception:
+                        detail = str(e)
+                    if "tool" not in detail.lower():
+                        break
+            if resp is None:
                 return self._send_json(500, {"detail": detail})
 
             # Headers go out only after Groq accepted the request, so a
