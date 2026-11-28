@@ -268,9 +268,9 @@ def _grounding_block(message, history=None):
         return ""
     return (
         "\n\n[LIVE CONTEXT — today is " + _today_pk() + " (Pakistan time).\n"
-        "Use these fresh search results to answer accurately as of today. "
-        "Never say your knowledge is cut off at 2024 when live context is "
-        "provided. If the results conflict, prefer the most recent dated item.\n"
+        "Answer strictly from the provided live search results. "
+        "Never say your knowledge is limited to 2024. "
+        "If the results conflict, prefer the most recent dated item.\n"
         + "\n".join(lines) + "]"
     )
 
