@@ -93,7 +93,15 @@ NEEDS_CURRENT_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Common Urdu terms -> English news query (Google News RSS returns nothing
+# Words that mark a message as a follow-up to something said before
+# ('us ka data hai?', 'aur batao', 'last wala sawal') — bare 'aur' is
+# deliberately NOT here: it starts too many fresh requests.
+FOLLOWUP_RE = re.compile(
+    r"last|pehle wala|upar wala|aur batao|detail|phir|"
+    r"us ka|is ka|uska|iska|"
+    r"لاسٹ|پہلے والا|اوپر والا|اور بتاؤ|مزید|تفصیل|پھر|اس کا|اس کے",
+    re.IGNORECASE,
+)
 # for Urdu-script queries under en-PK, so retry in English when needed).
 _EN_NEWS_MAP = (
     ("وزیراعظم", "Prime Minister of Pakistan"),
@@ -219,31 +227,53 @@ def _wiki_snippets(message, deadline):
     return [(title, extract[:600])] if extract else []
 
 
-def _grounding_block(message):
+def _today_pk():
+    return datetime.now(timezone(timedelta(hours=5))).strftime("%A, %d %B %Y")
+
+
+def _grounding_block(message, history=None):
     """Fresh-context block for the system prompt, or '' when the question
-    needs no grounding or every source failed."""
-    if not NEEDS_CURRENT_RE.search(message or ""):
+    needs no grounding or every source failed.
+
+    `history` is the cleaned conversation history (list of {role, content}).
+    A follow-up ('us ka data hai?', 'aur batao', 'last wala sawal') that
+    repeats no trigger words still grounds, using the last triggering
+    question in history as the search query — otherwise the model answers
+    a follow-up from its 2024 weights even though the previous turn was
+    grounded (the LIVE CONTEXT block lives only in that turn's system
+    prompt, never in the history the app sends)."""
+    query = None
+    if NEEDS_CURRENT_RE.search(message or ""):
+        query = message
+    elif history and FOLLOWUP_RE.search(message or ""):
+        users = [m for m in (history or [])
+                 if isinstance(m, dict) and m.get("role") == "user"]
+        for m in reversed(users[-6:]):
+            text = str(m.get("content") or "")
+            if NEEDS_CURRENT_RE.search(text):
+                query = text
+                break
+    if not query:
         return ""
     deadline = time.time() + GROUNDING_BUDGET
     lines = []
-    query = _search_query(message)
+    search_q = _search_query(query)
     # A mapped English query is tried FIRST when one matches: Google News
     # RSS returns junk/old items for Urdu-script queries instead of zero,
     # so a 'retry only on zero' rule would keep the junk.
-    eng = _english_news_query(message)
-    news = _news_snippets(eng, deadline) if eng else _news_snippets(query, deadline)
+    eng = _english_news_query(query)
+    news = _news_snippets(eng, deadline) if eng else _news_snippets(search_q, deadline)
     if not news and eng:
-        news = _news_snippets(query, deadline)
+        news = _news_snippets(search_q, deadline)
     for title, desc, pub in news[:4]:
         lines.append("- (News, %s) %s — %s" % (pub, title, desc))
     if time.time() < deadline:
-        for title, extract in _wiki_snippets(query, deadline)[:1]:
+        for title, extract in _wiki_snippets(search_q, deadline)[:1]:
             lines.append("- (Wikipedia: %s) %s" % (title, extract))
     if not lines:
         return ""
-    today = datetime.now(timezone(timedelta(hours=5))).strftime("%A, %d %B %Y")
     return (
-        "\n\n[LIVE CONTEXT — today is " + today + " (Pakistan time).\n"
+        "\n\n[LIVE CONTEXT — today is " + _today_pk() + " (Pakistan time).\n"
         "Use these fresh search results to answer accurately as of today. "
         "Never say your knowledge is cut off at 2024 when live context is "
         "provided. If the results conflict, prefer the most recent dated item.\n"
@@ -333,10 +363,17 @@ class handler(BaseHTTPRequestHandler):
                 )
 
             system = data.get("system") or DEFAULT_SYSTEM
-            system += _grounding_block(message)
+            hist = clean_history(data.get("history"))
+            ground = _grounding_block(message, hist)
+            if ground:
+                system += ground
+            else:
+                # Even without live search, the model should know what day
+                # it is — otherwise it falls back to its 2024 cutoff line.
+                system += "\n\n[Today is " + _today_pk() + " (Pakistan time).]"
             messages = (
                 [{"role": "system", "content": system}]
-                + clean_history(data.get("history"))
+                + hist
                 + [{"role": "user", "content": message}]
             )
             payload = json.dumps(

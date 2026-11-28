@@ -11,12 +11,13 @@ translated to natural Pakistani Urdu in ONE Groq call (same free key as
 /api/chat); if translation is unavailable the original headline is
 returned with translated:false - never invented.
 
-Google Trends: the public daily-trends RSS feed
+Google Trends: the old public daily-trends RSS feed
 (trends.google.com/trendingsearches/daily/rss) and the dailytrends API
-both return 404 as of 27 Nov 2026 - Google has retired them. The endpoint
-still tries them first; when they fail it falls back to the top Google
-News stories for the region, so the Trends tab shows genuinely trending
-stories instead of an error (never fabricated trends).
+both return 404 as of 27 Nov 2026 - Google retired them. The endpoint
+now uses Google's active public feed
+(trends.google.com/trending/rss?geo=PK|US). If that feed is blocked,
+it falls back to the top Google News stories for the region, so the
+Trends tab is never blank (never fabricated trends).
 
 Only the Python standard library is used. Responses carry
 Cache-Control s-maxage=600 so Vercel caches them for 10 minutes, and a
@@ -42,8 +43,6 @@ USER_AGENT = (
 )
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 NEWS_BASE = "https://news.google.com/rss"
-TRENDS_RSS = "https://trends.google.com/trends/trendingsearches/daily/rss"
-TRENDS_API = "https://trends.google.com/trends/api/dailytrends"
 CACHE_TTL = 600  # seconds
 
 _cache = {}  # key -> (expires_at, payload)
@@ -388,49 +387,39 @@ def _translate_chunk(chunk, key, debug=None):
 
 
 def fetch_trends(geo):
-    """Try the public Google Trends feeds. Returns (available, trends, note)."""
-    urls = [
-        TRENDS_RSS + "?" + urllib.parse.urlencode({"geo": geo}),
-        TRENDS_API + "?" + urllib.parse.urlencode(
-            {"hl": "en-US", "tz": "300", "geo": geo, "ns": "15"}
-        ),
-    ]
-    for url in urls:
-        try:
-            raw = fetch_text(url, timeout=20)
-        except urllib.error.HTTPError:
-            continue
-        except Exception:
-            continue
-        if url.startswith(TRENDS_RSS):
-            trends = []
-            for it in parse_rss(raw):
-                trends.append({"title": it["title"], "link": it["link"], "time": it["time"]})
-            if trends:
-                return True, trends[:10], ""
-        else:
-            try:
-                data = json.loads(raw[5:] if raw.startswith(")]}'") else raw)
-                days = data.get("default", {}).get("trendingSearchesDays", [])
-                trends = []
-                for day in days:
-                    for s in day.get("trendingSearches", []):
-                        title = s.get("title", {}).get("query", "")
-                        if title:
-                            trends.append({"title": title, "link": "https://trends.google.com/trends/explore?q=" + urllib.parse.quote(title), "time": day.get("date", "")})
-                if trends:
-                    return True, trends[:10], ""
-            except Exception:
-                continue
-    # Google closed both public Trends feeds (404/dead). Fall back to the
-    # top Google News stories for the region, so the Trends tab still shows
-    # genuinely trending stories instead of an error.
+    """Google's active Trends RSS feed, with a Google News fallback.
+    Returns (available, trends, note). Each trend is
+    {title, link, time}; the link goes to the Trends explore page for
+    that query (the feed's own <link> is just the feed URL)."""
+    # 1. Active public Trends feed (the old /trendingsearches/daily/rss
+    #    URL is retired, 404 — no longer tried).
     try:
-        lang = "en-PK" if geo == "PK" else "en-US"
+        raw = fetch_text(
+            "https://trends.google.com/trending/rss?geo=" + geo, timeout=10)
+        trends = []
+        for it in parse_rss(raw):
+            title = (it.get("title") or "").strip()
+            if not title:
+                continue
+            trends.append({
+                "title": title,
+                "link": "https://trends.google.com/trends/explore?q="
+                        + urllib.parse.quote(title) + "&geo=" + geo,
+                "time": it.get("time", ""),
+            })
+        if trends:
+            return True, trends[:10], ""
+    except Exception:
+        pass
+    # 2. Fallback: top Google News stories for the region (Urdu feed for
+    #    PK), so the tab is never blank even if Google blocks the Vercel
+    #    IP on the Trends feed.
+    try:
+        lang = "ur" if geo == "PK" else "en-US"
         rss = ("https://news.google.com/rss?hl=" + lang
                + "&gl=" + geo + "&ceid=" + geo + ":" + lang)
         trends = []
-        for it in parse_rss(fetch_text(rss, timeout=20)):
+        for it in parse_rss(fetch_text(rss, timeout=10)):
             trends.append({"title": it["title"], "link": it["link"], "time": it["time"]})
         if trends:
             return True, trends[:10], (
