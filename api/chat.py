@@ -276,6 +276,9 @@ def _grounding_block(message, history=None):
         "\n\n[LIVE CONTEXT — today is " + _today_pk() + " (Pakistan time).\n"
         "Answer strictly from the provided live search results. "
         "Never say your knowledge is limited to 2024. "
+        "Write personal names in Urdu script using their standard Pakistani "
+        "spelling (e.g. Shehbaz Sharif = شہباز شریف, Asif Ali Zardari = "
+        "آصف علی زرداری). "
         "If the results conflict, prefer the most recent dated item.\n"
         + "\n".join(lines) + "]"
     )
