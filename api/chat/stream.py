@@ -374,7 +374,11 @@ class handler(BaseHTTPRequestHandler):
                 {
                     "model": os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b"),
                     "messages": messages,
-                    "temperature": 0.7,
+                    # Grounded answers are factual: low temperature keeps
+                    # names/dates spelled exactly as in the live results
+                    # (at 0.7 the model sometimes garbled 'Shehbaz Sharif'
+                    # into 'شیباز اشرف' / 'شیحباز').
+                    "temperature": 0.3 if ground else 0.7,
                     "stream": True,
                 }
             ).encode("utf-8")
