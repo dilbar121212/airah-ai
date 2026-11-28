@@ -21,9 +21,11 @@ Groq free tier, no card: openai/gpt-oss-20b, 1,000 requests/day.
 
 Live grounding (Nov 2026): when a question needs current info
 (current/latest/today/2026/PM/price/موجودہ/...), the endpoint fetches
-fresh Google News RSS items (+ one Wikipedia summary) and injects them
-into the system prompt with today's date, so the model stops saying its
-knowledge ends in 2024. Fail-open: if the lookups fail, it answers
+fresh snippets and injects them into the system prompt with today's date,
+so the model stops saying its knowledge ends in 2024. Sources, in order:
+Tavily Search API when TAVILY_API_KEY is set in Vercel env vars (free
+Researcher plan, 1,000 credits/month, no card), else free Google News RSS
++ one Wikipedia summary. Fail-open: if the lookups fail, it answers
 from the model alone, as before.
 
 api.groq.com sits behind Cloudflare, which blocks script-like
@@ -128,6 +130,45 @@ _EN_NEWS_MAP = (
 
 GROUNDING_BUDGET = 5.0  # seconds, total, for all live lookups
 WIKI_UA = "AirahAI/1.0 (contact: silkylineai@gmail.com)"
+TAVILY_URL = "https://api.tavily.com/search"
+
+
+def _tavily_snippets(query, key, deadline):
+    """Live results from the Tavily Search API (free Researcher plan:
+    1,000 credits/month, no card; basic search = 1 credit). Returns
+    [(title, snippet, date)] — [] on any failure (bad key, no credits,
+    timeout), so the caller falls back to the free RSS sources."""
+    body = json.dumps(
+        {
+            "query": query[:300],
+            "search_depth": "basic",
+            "max_results": 5,
+            "include_answer": False,
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        TAVILY_URL,
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + key,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=_time_left(deadline)) as resp:
+            data = json.loads(resp.read())
+    except Exception:
+        return []
+    out = []
+    for r in (data.get("results") or [])[:4]:
+        title = (r.get("title") or "").strip()
+        content = (r.get("content") or "").strip()
+        if not title or not content:
+            continue
+        pub = (r.get("published_date") or "").strip()[:10]
+        out.append((title, content[:300], pub))
+    return out
 
 
 def _fetch_text(url, timeout, ua):
@@ -258,15 +299,23 @@ def _grounding_block(message, history=None):
     deadline = time.time() + GROUNDING_BUDGET
     lines = []
     search_q = _search_query(query)
-    # A mapped English query is tried FIRST when one matches: Google News
-    # RSS returns junk/old items for Urdu-script queries instead of zero,
-    # so a 'retry only on zero' rule would keep the junk.
-    eng = _english_news_query(query)
-    news = _news_snippets(eng, deadline) if eng else _news_snippets(search_q, deadline)
-    if not news and eng:
-        news = _news_snippets(search_q, deadline)
-    for title, desc, pub in news[:4]:
-        lines.append("- (News, %s) %s — %s" % (pub, title, desc))
+    # 1. Tavily first when its key is set (best snippets, 1 free credit per
+    #    search). Any failure falls through to the free RSS sources.
+    tavily_key = os.environ.get("TAVILY_API_KEY", "").strip()
+    tavily = _tavily_snippets(search_q, tavily_key, deadline) if tavily_key else []
+    for title, desc, pub in tavily[:4]:
+        lines.append("- (Tavily, %s) %s — %s" % (pub or "live", title, desc))
+    if not lines:
+        # 2. Free Google News RSS (no key needed).
+        # A mapped English query is tried FIRST when one matches: Google News
+        # RSS returns junk/old items for Urdu-script queries instead of zero,
+        # so a 'retry only on zero' rule would keep the junk.
+        eng = _english_news_query(query)
+        news = _news_snippets(eng, deadline) if eng else _news_snippets(search_q, deadline)
+        if not news and eng:
+            news = _news_snippets(search_q, deadline)
+        for title, desc, pub in news[:4]:
+            lines.append("- (News, %s) %s — %s" % (pub, title, desc))
     if time.time() < deadline:
         for title, extract in _wiki_snippets(search_q, deadline)[:1]:
             lines.append("- (Wikipedia: %s) %s" % (title, extract))
