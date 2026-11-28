@@ -1,11 +1,30 @@
 """Airah AI chat endpoint for Vercel (Python serverless function).
 
-POST /api/chat  {"message": "...", "language": "ur|en|auto", "system": "..."}
+POST /api/chat  {"message": "...", "language": "ur|en|auto", "system": "...",
+                 "history": [{"role": "user"|"assistant", "content": "..."}]}
 -> {"answer": "..."}
+
+`history` is OPTIONAL (Step 1 of the Nov 2026 upgrade): when present, the
+last 20 messages are sent to the provider before the new message, so the
+assistant remembers the conversation. Without it the endpoint behaves
+exactly as before.
+
+Rate limit (Step 2): when UPSTASH_REDIS_REST_URL and
+UPSTASH_REDIS_REST_TOKEN are set in Vercel env vars, each IP is limited to
+20 requests per 60 seconds; over the limit the endpoint answers 429 with
+{"detail": "rate_limited"}. Without those vars (or on any Upstash error)
+the check is skipped — fail-open, never blocks real users.
 
 Needs the GROQ_API_KEY environment variable in Vercel
 (Settings -> Environment Variables), then a redeploy.
 Groq free tier, no card: openai/gpt-oss-20b, 1,000 requests/day.
+
+Live grounding (Nov 2026): when a question needs current info
+(current/latest/today/2026/PM/price/موجودہ/...), the endpoint fetches
+fresh Google News RSS items (+ one Wikipedia summary) and injects them
+into the system prompt with today's date, so the model stops saying its
+knowledge ends in 2024. Fail-open: if the lookups fail, it answers
+from the model alone, as before.
 
 api.groq.com sits behind Cloudflare, which blocks script-like
 User-Agents with error 1010, so a browser-like User-Agent is required.
@@ -14,8 +33,13 @@ Only the Python standard library is used (no requirements.txt needed).
 
 import json
 import os
+import re
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler
 
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
@@ -32,6 +56,217 @@ DEFAULT_SYSTEM = (
     "If the user writes in Roman Urdu, reply in Roman Urdu using Pakistani "
     "Urdu words. If the user writes in Urdu script, reply in Urdu script."
 )
+
+MAX_MSG = 4000  # characters per message
+MAX_HISTORY = 20  # last N messages kept
+RATE_LIMIT = 20  # requests per window, per IP
+RATE_WINDOW = 60  # seconds
+
+
+def clean_history(history):
+    out = []
+    for m in (history or [])[-MAX_HISTORY:]:
+        role = m.get("role") if isinstance(m, dict) else None
+        text = str(m.get("content", ""))[:MAX_MSG] if isinstance(m, dict) else ""
+        if role in ("user", "assistant") and text.strip():
+            out.append({"role": role, "content": text})
+    return out
+
+
+def clean_message(message):
+    return str(message or "").strip()[:MAX_MSG]
+
+
+# ---- Live web search grounding (Nov 2026) ----
+# Groq's model knowledge ends in 2024, so when a question needs current
+# info we fetch fresh snippets and inject them into the system prompt.
+# Fail-open: any search error just means no grounding (old behaviour).
+# Only the Python standard library is used (no new dependencies).
+
+NEEDS_CURRENT_RE = re.compile(
+    r"current|latest|today|news|election|price|rate|score|weather|"
+    r"prime minister|president|who is|"
+    r"\bnow\b|\bpm\b|\b2025\b|\b2026\b|"
+    r"abhi|aaj|taaza|taza|wazir|sadar|qeemat|khabar|khabrein|mausam|"
+    r"موجودہ|ابھی|آج|تازہ|وزیراعظم|وزیر اعظم|صدر|قیمت|ریٹ|خبر|موسم|کون ہے",
+    re.IGNORECASE,
+)
+
+# Common Urdu terms -> English news query (Google News RSS returns nothing
+# for Urdu-script queries under en-PK, so retry in English when needed).
+_EN_NEWS_MAP = (
+    ("وزیراعظم", "Prime Minister of Pakistan"),
+    ("وزیر اعظم", "Prime Minister of Pakistan"),
+    ("صدر", "President of Pakistan"),
+    ("سونا", "gold price Pakistan"),
+    ("ڈالر", "dollar rate Pakistan"),
+    ("پیٹرول", "petrol price Pakistan"),
+    ("موسم", "Pakistan weather"),
+    ("کرکٹ", "Pakistan cricket"),
+    ("الیکشن", "Pakistan election"),
+    ("wazir-e-azam", "Prime Minister of Pakistan"),
+    ("wazireazam", "Prime Minister of Pakistan"),
+    ("wazir azam", "Prime Minister of Pakistan"),
+)
+
+GROUNDING_BUDGET = 5.0  # seconds, total, for all live lookups
+WIKI_UA = "AirahAI/1.0 (contact: silkylineai@gmail.com)"
+
+
+def _fetch_text(url, timeout, ua):
+    req = urllib.request.Request(url, headers={"User-Agent": ua})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def _time_left(deadline):
+    return max(1.0, deadline - time.time())
+
+
+def _search_query(message):
+    """Strip question words so the message becomes a search query
+    ('Who is the current Prime Minister of Pakistan?' ->
+    'current Prime Minister of Pakistan')."""
+    q = message or ""
+    for pat in (
+        r"who is", r"what is", r"tell me", r"can you tell me", r"please",
+        r"mujhe", r"batao", r"bata", r"yeh", r"\bye\b", r"\bhai\b", r"\bkya\b",
+        r"kon hai", r"kaun hai",
+        r"مجھے", r"یہ", r"بتاؤ", r"بتائو", r"کون ہے", r"کیا ہے", r"\bہے\b",
+        r"کہ", r"\?", r"؟",
+    ):
+        q = re.sub(pat, " ", q, flags=re.IGNORECASE)
+    q = re.sub(r"\s+", " ", q).strip()
+    return q or message
+
+
+def _news_snippets(query, deadline):
+    """Top Google News RSS items (free, no key). Returns
+    [(title, snippet, pubDate)] — [] on any failure."""
+    q = urllib.parse.quote_plus(query[:200])
+    url = ("https://news.google.com/rss/search?q=" + q
+           + "&hl=en-PK&gl=PK&ceid=PK:en")
+    try:
+        data = _fetch_text(url, _time_left(deadline), USER_AGENT)
+        root = ET.fromstring(data)
+    except Exception:
+        return []
+    out = []
+    for item in root.iter("item"):
+        title = (item.findtext("title") or "").strip()
+        if not title:
+            continue
+        pub = (item.findtext("pubDate") or "").strip()[:16]
+        desc = re.sub(r"<[^>]+>", " ", item.findtext("description") or "")
+        desc = re.sub(r"\s+", " ", desc).strip()
+        out.append((title, desc[:300], pub))
+        if len(out) >= 4:
+            break
+    return out
+
+
+def _english_news_query(message):
+    low = message.lower()
+    for key, eng in _EN_NEWS_MAP:
+        if key.lower() in low:
+            return eng
+    return None
+
+
+def _wiki_snippets(message, deadline):
+    """One Wikipedia summary (ur.wikipedia.org for Urdu-script questions,
+    en.wikipedia.org otherwise). Returns [(title, extract)]."""
+    base = ("ur.wikipedia.org" if re.search(r"[\u0600-\u06FF]", message)
+            else "en.wikipedia.org")
+    q = urllib.parse.quote_plus(message[:200])
+    try:
+        data = json.loads(_fetch_text(
+            "https://" + base + "/w/api.php?action=query&list=search"
+            "&srsearch=" + q + "&format=json&srlimit=1",
+            _time_left(deadline), WIKI_UA))
+        hits = (data.get("query") or {}).get("search") or []
+        if not hits:
+            return []
+        title = hits[0].get("title") or ""
+        if not title:
+            return []
+        t = urllib.parse.quote(title.replace(" ", "_"))
+        s = json.loads(_fetch_text(
+            "https://" + base + "/api/rest_v1/page/summary/" + t,
+            _time_left(deadline), WIKI_UA))
+    except Exception:
+        return []
+    extract = (s.get("extract") or "").strip()
+    return [(title, extract[:600])] if extract else []
+
+
+def _grounding_block(message):
+    """Fresh-context block for the system prompt, or '' when the question
+    needs no grounding or every source failed."""
+    if not NEEDS_CURRENT_RE.search(message or ""):
+        return ""
+    deadline = time.time() + GROUNDING_BUDGET
+    lines = []
+    query = _search_query(message)
+    news = _news_snippets(query, deadline)
+    if not news:
+        eng = _english_news_query(message)
+        if eng:
+            news = _news_snippets(eng, deadline)
+    for title, desc, pub in news[:4]:
+        lines.append("- (News, %s) %s — %s" % (pub, title, desc))
+    if time.time() < deadline:
+        for title, extract in _wiki_snippets(query, deadline)[:1]:
+            lines.append("- (Wikipedia: %s) %s" % (title, extract))
+    if not lines:
+        return ""
+    today = datetime.now(timezone(timedelta(hours=5))).strftime("%A, %d %B %Y")
+    return (
+        "\n\n[LIVE CONTEXT — today is " + today + " (Pakistan time).\n"
+        "Use these fresh search results to answer accurately as of today. "
+        "Never say your knowledge is cut off at 2024 when live context is "
+        "provided. If the results conflict, prefer the most recent dated item.\n"
+        + "\n".join(lines) + "]"
+    )
+
+
+def _client_ip(handler):
+    return (
+        (handler.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+        or "unknown"
+    )
+
+
+def is_limited(ip):
+    """True when this IP passed RATE_LIMIT requests in the current window.
+
+    Upstash Redis REST (free tier). Fail-open: without env vars, or on any
+    error, returns False. Upstash returns INCR results as strings, so the
+    count is cast to int before comparing.
+    """
+    url = os.environ.get("UPSTASH_REDIS_REST_URL", "").strip()
+    tok = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "").strip()
+    if not url or not tok:
+        return False
+    key = "rl:%s:%d" % (ip, int(time.time() // RATE_WINDOW))
+    try:
+        payload = json.dumps([["INCR", key], ["EXPIRE", key, RATE_WINDOW]]).encode(
+            "utf-8"
+        )
+        req = urllib.request.Request(
+            url.rstrip("/") + "/pipeline",
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": "Bearer " + tok,
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=2) as resp:
+            out = json.loads(resp.read())
+        return int(out[0].get("result", 0)) > RATE_LIMIT
+    except Exception:
+        return False
 
 
 class handler(BaseHTTPRequestHandler):
@@ -51,13 +286,15 @@ class handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         try:
+            if is_limited(_client_ip(self)):
+                return self._send(429, {"detail": "rate_limited"})
             length = int(self.headers.get("Content-Length") or 0)
             raw = self.rfile.read(length) if length > 0 else b"{}"
             try:
                 data = json.loads(raw or b"{}")
             except json.JSONDecodeError:
                 return self._send(400, {"detail": "Invalid JSON body"})
-            message = (data.get("message") or "").strip()
+            message = clean_message(data.get("message"))
             if not message:
                 return self._send(400, {"detail": "message is required"})
 
@@ -75,13 +312,16 @@ class handler(BaseHTTPRequestHandler):
                 )
 
             system = data.get("system") or DEFAULT_SYSTEM
+            system += _grounding_block(message)
+            messages = (
+                [{"role": "system", "content": system}]
+                + clean_history(data.get("history"))
+                + [{"role": "user", "content": message}]
+            )
             payload = json.dumps(
                 {
                     "model": os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b"),
-                    "messages": [
-                        {"role": "system", "content": system},
-                        {"role": "user", "content": message},
-                    ],
+                    "messages": messages,
                     "temperature": 0.7,
                 }
             ).encode("utf-8")
