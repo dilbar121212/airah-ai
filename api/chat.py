@@ -87,12 +87,12 @@ def clean_message(message):
 
 NEEDS_CURRENT_RE = re.compile(
     r"current|latest|today|news|election|price|rate|score|weather|"
-    r"prime minister|president|who is|"
+    r"prime minister|president|who is|where is|where are|"
     r"\bnow\b|\bpm\b|\b2025\b|\b2026\b|"
     r"abhi|aaj|taaza|taza|wazir|sadar|qeemat|khabar|khabrein|mausam|"
     r"mojooda|maujooda|moujooda|"
-    r"is waqt|iss waqt|filhal|"
-    r"موجود|پی ایم|وزیر|پرائم منسٹر|حالیہ|ابھی|آج|تازہ|وزیراعظم|وزیر اعظم|صدر|قیمت|ریٹ|خبر|موسم|کون ہے|اس وقت|فی الحال",
+    r"is waqt|iss waqt|filhal|is time|kahan hai|kahan hain|kidhar hai|kidhar hain|"
+    r"موجود|پی ایم|وزیر|پرائم منسٹر|حالیہ|ابھی|آج|تازہ|وزیراعظم|وزیر اعظم|صدر|قیمت|ریٹ|خبر|موسم|کون ہے|اس وقت|فی الحال|کہاں ہے|کہاں ہیں|کدھر ہے|کدھر ہیں|ٹائم",
     re.IGNORECASE,
 )
 
@@ -127,6 +127,13 @@ _EN_NEWS_MAP = (
     ("wazir-e-azam", "Prime Minister of Pakistan"),
     ("wazireazam", "Prime Minister of Pakistan"),
     ("wazir azam", "Prime Minister of Pakistan"),
+    # Whereabouts of public figures: an Urdu name query returns thin /
+    # confused Tavily results (it once matched a random namesake on
+    # LinkedIn), so map the top names to English 'whereabouts' queries.
+    ("عمران خان", "Imran Khan whereabouts current"),
+    ("نواز شریف", "Nawaz Sharif whereabouts current"),
+    ("مریم نواز", "Maryam Nawaz current"),
+    ("بلاول بھٹو", "Bilawal Bhutto current"),
 )
 
 GROUNDING_BUDGET = 5.0  # seconds, total, for all live lookups
@@ -194,10 +201,12 @@ def _search_query(message):
     'current Prime Minister of Pakistan')."""
     q = message or ""
     for pat in (
-        r"who is", r"what is", r"tell me", r"can you tell me", r"please",
+        r"who is", r"what is", r"where is", r"where are", r"tell me",
+        r"can you tell me", r"please",
         r"mujhe", r"batao", r"bata", r"yeh", r"\bye\b", r"\bhai\b", r"\bkya\b",
-        r"kon hai", r"kaun hai",
+        r"kon hai", r"kaun hai", r"kahan hai", r"kahan hain", r"kidhar",
         r"مجھے", r"یہ", r"بتاؤ", r"بتائو", r"کون ہے", r"کیا ہے", r"\bہے\b",
+        r"کہاں", r"کدھر", r"\bہیں\b", r"ٹائم", r"\bاس\b", r"اچھا",
         r"کہ", r"\bوہ\b", r"\bنام\b", r"\?", r"؟",
     ):
         q = re.sub(pat, " ", q, flags=re.IGNORECASE)
