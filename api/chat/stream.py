@@ -8,10 +8,10 @@ Same body and same history/limit rules as /api/chat (Nov 2026 upgrade).
 The frontend tries this endpoint first and falls back to /api/chat when
 it is unavailable, so an older client keeps working.
 
-Live grounding: same as /api/chat — current-info questions get fresh
-snippets (Tavily when TAVILY_API_KEY is set, else free Google News RSS +
-Wikipedia) injected into the system prompt before the Groq call
-(see api/chat.py).
+Live grounding: same as /api/chat — EVERY message except a bare greeting
+is searched first (no keyword filter), the query is translated to
+English when needed, and Tavily's answer + snippets are injected with
+today's date and a strict use-the-live-results rule (see api/chat.py).
 
 Rate limit: same Upstash rule as /api/chat (20 requests / 60s per IP,
 fail-open without env vars); over the limit the endpoint answers 429
@@ -77,17 +77,6 @@ def clean_message(message):
 # Fail-open: any search error just means no grounding (old behaviour).
 # Only the Python standard library is used (no new dependencies).
 # (Same helper as api/chat.py — the two endpoints stay self-contained.)
-
-NEEDS_CURRENT_RE = re.compile(
-    r"current|latest|today|news|election|price|rate|score|weather|"
-    r"prime minister|president|who is|where is|where are|"
-    r"\bnow\b|\bpm\b|\b2025\b|\b2026\b|"
-    r"abhi|aaj|taaza|taza|wazir|sadar|qeemat|khabar|khabrein|mausam|"
-    r"mojooda|maujooda|moujooda|"
-    r"is waqt|iss waqt|filhal|is time|kahan hai|kahan hain|kidhar hai|kidhar hain|"
-    r"موجود|پی ایم|وزیر|پرائم منسٹر|حالیہ|ابھی|آج|تازہ|وزیراعظم|وزیر اعظم|صدر|قیمت|ریٹ|خبر|موسم|کون ہے|اس وقت|فی الحال|کہاں ہے|کہاں ہیں|کدھر ہے|کدھر ہیں|ٹائم",
-    re.IGNORECASE,
-)
 
 # Words that mark a message as a follow-up to something said before
 # ('us ka data hai?', 'aur batao', 'last wala sawal') — bare 'aur' is
@@ -281,46 +270,131 @@ def _today_pk():
     return datetime.now(timezone(timedelta(hours=5))).strftime("%A, %d %B %Y")
 
 
-def _grounding_block(message, history=None):
-    """Fresh-context block for the system prompt + the primary source
-    that supplied it, as (block, source) — ('', 'none') when the
-    question needs no grounding or every source failed. `source` is
-    one of 'tavily' | 'news' | 'wiki' | 'none'; /api/chat returns it
-    as `grounding_source` so a live test can prove which source ran.
+# A bare greeting / thanks / farewell is the ONLY message that skips the
+# live search. Anything longer (a greeting + a question) is searched.
+_GREETING_RE = re.compile(
+    r"^\s*(salam|assalamu?\s+alaikum|aoa|hi+|hello+|hey+|adaab|"
+    r"shukriya|thanks?|thank\s+you|bye+|allah\s+hafiz|khuda\s+hafiz|"
+    r"good\s+(morning|afternoon|evening|night)|subah\s+bakhair|"
+    r"shab\s+bakhair|kya\s+haal\s+hai|kia\s+haal\s+hai|how\s+are\s+you)"
+    r"[\s.!?]*$",
+    re.IGNORECASE,
+)
+
+
+def _is_greeting(message):
+    """True only for a bare greeting / thanks / farewell."""
+    return bool(_GREETING_RE.match(message or ""))
+
+
+def _translate_query(message, groq_key, deadline):
+    """Convert a non-English user question into a short English web
+    search query (4-6 words) with one fast Groq call. Returns '' on any
+    failure — the caller falls back to the map / stripped query. Tavily
+    works poorly on raw Urdu script, so this runs before Tavily whenever
+    the map has no English query for the question."""
+    if not groq_key or not re.search(r"[\u0600-\u06FF]", message or ""):
+        return ""
+    body = json.dumps(
+        {
+            "model": os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b"),
+            "messages": [
+                {
+                    "role": "user",
+                    "content": (
+                        "Convert this user question into a short English "
+                        "web search query of 4-6 words. Reply with ONLY "
+                        "the query, no explanation, no quotes.\nQuestion: "
+                        + (message or "")[:300]
+                    ),
+                }
+            ],
+            "temperature": 0,
+            # gpt-oss-20b is a reasoning model: with max_tokens=40 the
+            # reply is all reasoning and content comes back empty, so
+            # give it room (200) and keep reasoning short (low).
+            "reasoning_effort": "low",
+            "max_tokens": 200,
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        GROQ_URL,
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + groq_key,
+            "User-Agent": USER_AGENT,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(
+            req, timeout=min(2.0, _time_left(deadline))
+        ) as resp:
+            out = json.loads(resp.read())
+        q = (out["choices"][0]["message"]["content"] or "").strip()
+        q = q.strip("\"'").rstrip("?.").split("\n")[0].strip()
+        return q[:100] if q else ""
+    except Exception:
+        return ""
+
+
+def _grounding_block(message, history=None, groq_key=None):
+    """Fresh-context block for the system prompt + (source, query used),
+    as (block, source, query) — ('', 'none', None) when no grounding ran.
+
+    Search policy (Nov 2026, owner's strict rule): ALWAYS search first,
+    for every message except a bare greeting / thanks / farewell. No
+    keyword guessing — the old trigger list missed real questions
+    ('Imran Khan kahan hain' had no trigger word, so it got a
+    hallucinated 'London' answer with no search at all). A follow-up
+    ('aur batao', 'last wala sawal') reuses the last non-greeting user
+    question as the search query.
+
+    The search query sent to Tavily is ALWAYS English: the map covers the
+    top entities; otherwise one fast Groq call translates the Urdu/Roman
+    Urdu question into a 4-6 word English query; otherwise the stripped
+    query + ' current 2026'. Raw Urdu queries return thin/confused Tavily
+    results (once matched a random namesake on LinkedIn).
+
+    `source` is 'tavily' | 'news' | 'wiki' | 'none'; /api/chat returns it
+    as `grounding_source`, plus `tavily_key_loaded` (bool, never the key)
+    and the exact `search_query`, so a live test can prove which source
+    ran and what was searched.
 
     `history` is the cleaned conversation history (list of {role, content}).
-    A follow-up ('us ka data hai?', 'aur batao', 'last wala sawal') that
-    repeats no trigger words still grounds, using the last triggering
-    question in history as the search query — otherwise the model answers
-    a follow-up from its 2024 weights even though the previous turn was
-    grounded (the LIVE CONTEXT block lives only in that turn's system
-    prompt, never in the history the app sends)."""
+    A follow-up reuses the last non-greeting user question — otherwise the
+    model answers a follow-up from its 2024 weights even though the
+    previous turn was grounded (the LIVE CONTEXT block lives only in that
+    turn's system prompt, never in the history the app sends)."""
+    msg = message or ""
+    if _is_greeting(msg):
+        return "", "none", None
     query = None
-    if NEEDS_CURRENT_RE.search(message or ""):
-        query = message
-    elif history and FOLLOWUP_RE.search(message or ""):
+    if history and FOLLOWUP_RE.search(msg):
         users = [m for m in (history or [])
                  if isinstance(m, dict) and m.get("role") == "user"]
         for m in reversed(users[-6:]):
             text = str(m.get("content") or "")
-            if NEEDS_CURRENT_RE.search(text):
+            if text and not _is_greeting(text):
                 query = text
                 break
-    if not query:
-        return "", "none"
+    if query is None:
+        query = msg
     deadline = time.time() + GROUNDING_BUDGET
     lines = []
     source = "none"
+    query_used = None
     search_q = _search_query(query)
-    # The query sent to Tavily MUST be English: an Urdu-script query
-    # returns thin Urdu results, and Tavily's generated `answer` is
-    # what settles two-name questions. Use the mapped English query
-    # when one matches; otherwise append 'current 2026' to an Urdu
-    # query so Tavily biases to up-to-date results.
+    has_urdu = bool(re.search(r"[\u0600-\u06FF]", search_q))
+    # Best English query: map first, else one fast Groq translation.
     eng = _english_news_query(query)
-    tavily_q = eng if eng else search_q
-    if not eng and re.search(r"[\u0600-\u06FF]", search_q):
-        tavily_q = search_q + " current 2026"
+    translated = ""
+    if not eng and has_urdu and groq_key:
+        translated = _translate_query(query, groq_key, deadline)
+    search_en = eng or translated or None
+    tavily_q = search_en or (search_q + " current 2026" if has_urdu else search_q)
+    news_q = search_en or search_q
     # 1. Tavily first when its key is set (direct answer + best
     #    snippets, 1 free credit per search). Any failure falls through
     #    to the free RSS sources.
@@ -336,31 +410,32 @@ def _grounding_block(message, history=None):
         lines.append("- (Tavily, %s) %s — %s" % (pub or "live", title, desc))
     if lines:
         source = "tavily"
+        query_used = tavily_q
     if not lines:
         # 2. Free Google News RSS (no key needed).
-        # A mapped English query is tried FIRST when one matches: Google News
-        # RSS returns junk/old items for Urdu-script queries instead of zero,
-        # so a 'retry only on zero' rule would keep the junk.
-        news = _news_snippets(eng, deadline) if eng else _news_snippets(search_q, deadline)
-        if not news and eng:
+        news = _news_snippets(news_q, deadline)
+        if not news and news_q != search_q:
             news = _news_snippets(search_q, deadline)
         for title, desc, pub in news[:4]:
             lines.append("- (News, %s) %s — %s" % (pub, title, desc))
         if lines:
             source = "news"
+            query_used = news_q
     if time.time() < deadline:
         for title, extract in _wiki_snippets(search_q, deadline)[:1]:
             lines.append("- (Wikipedia: %s) %s" % (title, extract))
             if source == "none":
                 source = "wiki"
+                query_used = search_q
     if not lines:
-        return "", "none"
+        return "", "none", None
     return (
         (
             "\n\n[LIVE CONTEXT — today is " + _today_pk() + " (Pakistan time).\n"
-            "Always trust the provided live web search results over your "
-            "training data. "
-            "Never say your knowledge is limited to 2024. "
+            "You MUST answer directly using the LIVE WEB SEARCH RESULTS "
+            "provided below. NEVER tell the user to 'check news websites or "
+            "social media'. NEVER say your knowledge is limited to 2024. "
+            "Answer in the user's language (Urdu / Roman Urdu / English). "
             "If the conversation history says something different, trust these "
             "live results — the history may contain an old or wrong answer. "
             "Correct it, do not repeat it. "
@@ -371,6 +446,7 @@ def _grounding_block(message, history=None):
             + "\n".join(lines) + "]"
         ),
         source,
+        query_used,
     )
 
 
@@ -457,7 +533,7 @@ class handler(BaseHTTPRequestHandler):
 
             system = data.get("system") or DEFAULT_SYSTEM
             hist = clean_history(data.get("history"))
-            ground, _ = _grounding_block(message, hist)
+            ground, _, _ = _grounding_block(message, hist, key)
             if ground:
                 system += ground
             else:
