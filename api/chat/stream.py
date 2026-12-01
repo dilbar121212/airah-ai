@@ -17,12 +17,13 @@ Rate limit: same Upstash rule as /api/chat (20 requests / 60s per IP,
 fail-open without env vars); over the limit the endpoint answers 429
 with {"detail": "rate_limited"}.
 
-4-tier sequential LLM fallback (Dec 2026) — same chain as /api/chat:
+5-tier sequential LLM fallback (Dec 2026) — same chain as /api/chat:
 Gemini (GEMINI_API_KEY, gemini-2.5-flash) -> Groq (GROQ_API_KEY,
-llama-3.3-70b-versatile) -> xAI Grok (XAI_API_KEY, grok-2-latest,
-grok-beta only on a 404 model-not-found) -> Anthropic Claude
+openai/gpt-oss-20b) -> xAI Grok (XAI_API_KEY, grok-2-latest,
+grok-beta only on a 404 model-not-found) -> OpenRouter
+(OPENROUTER_API_KEY, openrouter/free) -> Anthropic Claude
 (ANTHROPIC_API_KEY, claude-3-5-haiku-latest, max_tokens 750, paid,
-ONLY if Tiers 1-3 all fail). A tier is skipped entirely when its API
+ONLY if Tiers 1-4 all fail). A tier is skipped entirely when its API
 key env var is missing/empty. History is trimmed to the last 8
 messages to save tokens. The response is still plain-text chunks
 exactly as before, so no frontend change is needed; the chosen
@@ -60,6 +61,10 @@ GEMINI_MODEL = "gemini-2.5-flash"
 XAI_URL = "https://api.x.ai/v1/chat/completions"
 XAI_MODEL = "grok-2-latest"
 XAI_MODEL_FALLBACK = "grok-beta"
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+OPENROUTER_MODEL = "openrouter/free"
+OPENROUTER_REFERER = "https://airah-ai.vercel.app"
+OPENROUTER_TITLE = "Airah AI"
 CLAUDE_URL = "https://api.anthropic.com/v1/messages"
 CLAUDE_MODEL = "claude-3-5-haiku-latest"
 CLAUDE_MAX_TOKENS = 750
@@ -79,13 +84,13 @@ DEFAULT_SYSTEM = (
 )
 
 
-# ---- 4-tier sequential LLM fallback (Dec 2026) ----
+# ---- 5-tier sequential LLM fallback (Dec 2026) ----
 # Same chain as api/chat.py: tiers are tried in order; the first tier
 # that accepts the streaming request wins. Any failure (HTTP error,
 # network error, HTTP 429) before headers are sent moves to the next
 # tier. A tier whose API key env var is missing/empty is skipped
-# entirely — never called. Tier 4 (Claude, paid) is only ever reached
-# when Tiers 1-3 all fail or are skipped. No API key is ever logged
+# entirely — never called. Tier 5 (Claude, paid) is only ever reached
+# when Tiers 1-4 all fail or are skipped. No API key is ever logged
 # or returned.
 def _tiers():
     """Ordered tier specs: (provider, tier, key_env, model, url, kind)."""
@@ -95,12 +100,20 @@ def _tiers():
             "groq",
             2,
             "GROQ_API_KEY",
-            os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile"),
+            os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b"),
             GROQ_URL,
             "openai",
         ),
         ("grok", 3, "XAI_API_KEY", XAI_MODEL, XAI_URL, "openai"),
-        ("claude", 4, "ANTHROPIC_API_KEY", CLAUDE_MODEL, CLAUDE_URL, "anthropic"),
+        (
+            "openrouter",
+            4,
+            "OPENROUTER_API_KEY",
+            OPENROUTER_MODEL,
+            OPENROUTER_URL,
+            "openai",
+        ),
+        ("claude", 5, "ANTHROPIC_API_KEY", CLAUDE_MODEL, CLAUDE_URL, "anthropic"),
     ]
 
 
@@ -127,7 +140,7 @@ def _is_model_not_found(exc):
     return "model" in _error_detail(exc).lower() and "not found" in _error_detail(exc).lower()
 
 
-def _call_openai_tier(url, key, model, messages, temperature, timeout=60):
+def _call_openai_tier(url, key, model, messages, temperature, timeout=60, extra_headers=None):
     """One OpenAI-compatible chat call. Returns the answer text.
 
     Raises on any failure (including an empty answer). Retries once
@@ -141,14 +154,17 @@ def _call_openai_tier(url, key, model, messages, temperature, timeout=60):
     payload = json.dumps(body).encode("utf-8")
     last_exc = None
     for _attempt in range(2):
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + key,
+            "User-Agent": USER_AGENT,
+        }
+        if extra_headers:
+            headers.update(extra_headers)
         req = urllib.request.Request(
             url,
             data=payload,
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": "Bearer " + key,
-                "User-Agent": USER_AGENT,
-            },
+            headers=headers,
             method="POST",
         )
         try:
@@ -246,8 +262,15 @@ def _chat_with_fallback(messages, temperature, timeout=60):
                     else:
                         raise
             else:
+                extra = None
+                if provider == "openrouter":
+                    extra = {
+                        "HTTP-Referer": OPENROUTER_REFERER,
+                        "X-Title": OPENROUTER_TITLE,
+                    }
                 answer = _call_openai_tier(
-                    url, key, model, messages, temperature, timeout
+                    url, key, model, messages, temperature, timeout,
+                    extra_headers=extra,
                 )
             return answer, provider, tier, None
         except Exception as e:  # noqa: BLE001 - move to the next tier
@@ -306,6 +329,9 @@ def _open_stream_tier(provider, key, model, url, kind, messages, temperature, ti
                 "Authorization": "Bearer " + key,
                 "User-Agent": USER_AGENT,
             }
+            if provider == "openrouter":
+                headers["HTTP-Referer"] = OPENROUTER_REFERER
+                headers["X-Title"] = OPENROUTER_TITLE
         payload = json.dumps(body).encode("utf-8")
         last_exc = None
         for _attempt in range(2):
@@ -601,7 +627,7 @@ def _is_greeting(message):
 def _translate_query(message, deadline, groq_key=None):
     """Convert a non-English user question into a short English web
     search query (4-6 words) with one fast call through the same
-    4-tier fallback chain (first available provider wins). Returns ''
+    5-tier fallback chain (first available provider wins). Returns ''
     on any failure — the caller falls back to the map / stripped query.
     If no provider key is set, the tier chain is skipped directly and
     '' is returned; a translation failure never breaks the main call.
@@ -650,7 +676,7 @@ def _grounding_block(message, history=None, groq_key=None):
     question as the search query.
 
     The search query sent to Tavily is ALWAYS English: the map covers the
-    top entities; otherwise one fast call through the 4-tier fallback
+    top entities; otherwise one fast call through the 5-tier fallback
     chain translates the Urdu/Roman Urdu question into a 4-6 word
     English query (skipped when no provider key is set); otherwise the
     stripped query + ' current 2026'. Raw Urdu queries return
@@ -826,8 +852,9 @@ class handler(BaseHTTPRequestHandler):
                     {
                         "detail": (
                             "No LLM API key is set on the server. "
-                            "Add GEMINI_API_KEY, GROQ_API_KEY, XAI_API_KEY "
-                            "or ANTHROPIC_API_KEY in Vercel Settings -> "
+                            "Add GEMINI_API_KEY, GROQ_API_KEY, XAI_API_KEY, "
+                            "OPENROUTER_API_KEY or ANTHROPIC_API_KEY in "
+                            "Vercel Settings -> "
                             "Environment Variables, then redeploy."
                         )
                     },
@@ -862,7 +889,7 @@ class handler(BaseHTTPRequestHandler):
             # (at 0.7 the model sometimes garbled 'Shehbaz Sharif'
             # into 'شیباز اشرف' / 'شیحباز').
             temperature = 0.3 if ground else 0.7
-            # 4-tier fallback: try each tier's streaming request in
+            # 5-tier fallback: try each tier's streaming request in
             # order. Headers go out only after a tier accepts, so a
             # failed tier still falls through to the next tier before
             # any body is sent. The body stays plain-text chunks
