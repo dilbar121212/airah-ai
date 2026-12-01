@@ -17,10 +17,26 @@ Rate limit: same Upstash rule as /api/chat (20 requests / 60s per IP,
 fail-open without env vars); over the limit the endpoint answers 429
 with {"detail": "rate_limited"}.
 
-Groq streams Server-Sent Events: lines like
+4-tier sequential LLM fallback (Dec 2026) — same chain as /api/chat:
+Gemini (GEMINI_API_KEY, gemini-2.5-flash) -> Groq (GROQ_API_KEY,
+llama-3.3-70b-versatile) -> xAI Grok (XAI_API_KEY, grok-2-latest,
+grok-beta only on a 404 model-not-found) -> Anthropic Claude
+(ANTHROPIC_API_KEY, claude-3-5-haiku-latest, max_tokens 750, paid,
+ONLY if Tiers 1-3 all fail). A tier is skipped entirely when its API
+key env var is missing/empty. History is trimmed to the last 8
+messages to save tokens. The response is still plain-text chunks
+exactly as before, so no frontend change is needed; the chosen
+provider/tier are exposed as X-Airah-Provider and X-Airah-Tier
+response headers. Headers go out only after the chosen provider has
+accepted the request, so a failed tier can still fall through to the
+next tier before any body is sent.
+
+OpenAI-style providers stream Server-Sent Events: lines like
   data: {"choices": [{"delta": {"content": "Hello"}}]}
-ending with `data: [DONE]`. Each text delta is written to the response
-and flushed at once.
+ending with `data: [DONE]`. Claude streams Anthropic SSE
+(event content_block_delta with delta {"type": "text_delta",
+"text": "..."}). Each text delta is written to the response as
+plain text and flushed at once.
 
 Only the Python standard library is used (no requirements.txt needed).
 """
@@ -37,6 +53,17 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler
 
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+GEMINI_URL = (
+    "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+)
+GEMINI_MODEL = "gemini-2.5-flash"
+XAI_URL = "https://api.x.ai/v1/chat/completions"
+XAI_MODEL = "grok-2-latest"
+XAI_MODEL_FALLBACK = "grok-beta"
+CLAUDE_URL = "https://api.anthropic.com/v1/messages"
+CLAUDE_MODEL = "claude-3-5-haiku-latest"
+CLAUDE_MAX_TOKENS = 750
+CLAUDE_VERSION = "2023-06-01"
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -51,8 +78,292 @@ DEFAULT_SYSTEM = (
     "Urdu words. If the user writes in Urdu script, reply in Urdu script."
 )
 
+
+# ---- 4-tier sequential LLM fallback (Dec 2026) ----
+# Same chain as api/chat.py: tiers are tried in order; the first tier
+# that accepts the streaming request wins. Any failure (HTTP error,
+# network error, HTTP 429) before headers are sent moves to the next
+# tier. A tier whose API key env var is missing/empty is skipped
+# entirely — never called. Tier 4 (Claude, paid) is only ever reached
+# when Tiers 1-3 all fail or are skipped. No API key is ever logged
+# or returned.
+def _tiers():
+    """Ordered tier specs: (provider, tier, key_env, model, url, kind)."""
+    return [
+        ("gemini", 1, "GEMINI_API_KEY", GEMINI_MODEL, GEMINI_URL, "openai"),
+        (
+            "groq",
+            2,
+            "GROQ_API_KEY",
+            os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile"),
+            GROQ_URL,
+            "openai",
+        ),
+        ("grok", 3, "XAI_API_KEY", XAI_MODEL, XAI_URL, "openai"),
+        ("claude", 4, "ANTHROPIC_API_KEY", CLAUDE_MODEL, CLAUDE_URL, "anthropic"),
+    ]
+
+
+def _error_detail(exc):
+    """Short error text from an exception, without any key material."""
+    if isinstance(exc, urllib.error.HTTPError):
+        try:
+            err = json.loads(exc.read())
+            msg = err.get("error", {}).get("message") or err.get("error") or ""
+            if isinstance(msg, dict):
+                msg = msg.get("message", "")
+            if msg:
+                return "HTTP %s: %s" % (exc.code, str(msg)[:200])
+        except Exception:
+            pass
+        return "HTTP %s" % exc.code
+    return str(exc)[:200]
+
+
+def _is_model_not_found(exc):
+    """True for a 404 / model-not-found error (xAI grok-beta fallback)."""
+    if isinstance(exc, urllib.error.HTTPError) and exc.code == 404:
+        return True
+    return "model" in _error_detail(exc).lower() and "not found" in _error_detail(exc).lower()
+
+
+def _call_openai_tier(url, key, model, messages, temperature, timeout=60):
+    """One OpenAI-compatible chat call. Returns the answer text.
+
+    Raises on any failure (including an empty answer). Retries once
+    when the provider complains about a tool call — a retry that still
+    fails raises, so the caller can move to the next tier."""
+    body = {
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+    }
+    payload = json.dumps(body).encode("utf-8")
+    last_exc = None
+    for _attempt in range(2):
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": "Bearer " + key,
+                "User-Agent": USER_AGENT,
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                out = json.loads(resp.read())
+            answer = (out["choices"][0]["message"]["content"] or "").strip()
+            if not answer:
+                raise RuntimeError("empty answer from provider")
+            return answer
+        except Exception as e:  # noqa: BLE001 - any failure moves tiers
+            last_exc = e
+            if "tool" in _error_detail(e).lower():
+                continue
+            raise
+    raise last_exc
+
+
+def _call_claude_tier(key, system, messages, temperature, timeout=60):
+    """One Anthropic Messages API call. `messages` must NOT contain a
+    system-role message — the system prompt goes in the top-level
+    "system" field. Returns the answer text; raises on any failure."""
+    chat_messages = [
+        {"role": m["role"], "content": m["content"]}
+        for m in messages
+        if m.get("role") in ("user", "assistant")
+    ]
+    body = {
+        "model": CLAUDE_MODEL,
+        "max_tokens": CLAUDE_MAX_TOKENS,
+        "system": system,
+        "messages": chat_messages,
+        "temperature": temperature,
+    }
+    payload = json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(
+        CLAUDE_URL,
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "x-api-key": key,
+            "anthropic-version": CLAUDE_VERSION,
+            "User-Agent": USER_AGENT,
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        out = json.loads(resp.read())
+    parts = []
+    for block in out.get("content") or []:
+        if isinstance(block, dict) and block.get("type") == "text":
+            parts.append(block.get("text") or "")
+    answer = "".join(parts).strip()
+    if not answer:
+        raise RuntimeError("empty answer from provider")
+    return answer
+
+
+def _split_system(messages):
+    """Split an OpenAI-style message list into (system_text, chat_msgs)."""
+    system = ""
+    rest = []
+    for m in messages or []:
+        if m.get("role") == "system" and not system:
+            system = m.get("content") or ""
+        else:
+            rest.append(m)
+    return system, rest
+
+
+def _chat_with_fallback(messages, temperature, timeout=60):
+    """Try the tiers in order (non-streaming, used by the grounding
+    translation helper). Returns (answer, provider, tier, detail):
+    on success (answer, provider, tier, None); when every tier fails
+    or is skipped, (None, None, None, last_error_detail). Tiers with a
+    missing/empty key are skipped directly to the next tier."""
+    last_detail = "No LLM API key is set on the server."
+    for provider, tier, key_env, model, url, kind in _tiers():
+        key = os.environ.get(key_env, "").strip()
+        if not key:
+            continue  # missing/empty key: skip directly to next tier
+        try:
+            if kind == "anthropic":
+                system, rest = _split_system(messages)
+                answer = _call_claude_tier(key, system, rest, temperature, timeout)
+            elif provider == "grok":
+                try:
+                    answer = _call_openai_tier(
+                        url, key, model, messages, temperature, timeout
+                    )
+                except Exception as e:  # noqa: BLE001 - grok-beta fallback
+                    if _is_model_not_found(e):
+                        answer = _call_openai_tier(
+                            url, key, XAI_MODEL_FALLBACK, messages, temperature, timeout
+                        )
+                    else:
+                        raise
+            else:
+                answer = _call_openai_tier(
+                    url, key, model, messages, temperature, timeout
+                )
+            return answer, provider, tier, None
+        except Exception as e:  # noqa: BLE001 - move to the next tier
+            last_detail = _error_detail(e)
+            continue
+    return None, None, None, last_detail
+
+
+def _any_llm_key_set():
+    return any(
+        os.environ.get(env, "").strip()
+        for _p, _t, env, _m, _u, _k in _tiers()
+    )
+
+
+def _open_stream_tier(provider, key, model, url, kind, messages, temperature, timeout=60):
+    """Open a streaming request with one tier. Returns the open
+    response object on HTTP success; raises on any failure, so the
+    caller can try the next tier BEFORE any headers are sent to the
+    client. Retries once on a tool-call complaint. For xAI, a 404
+    model-not-found retries once with grok-beta."""
+    models = [model]
+    if provider == "grok":
+        models.append(XAI_MODEL_FALLBACK)
+
+    def _open_one(mdl):
+        if kind == "anthropic":
+            system, rest = _split_system(messages)
+            body = {
+                "model": CLAUDE_MODEL,
+                "max_tokens": CLAUDE_MAX_TOKENS,
+                "system": system,
+                "messages": [
+                    {"role": m["role"], "content": m["content"]}
+                    for m in rest
+                    if m.get("role") in ("user", "assistant")
+                ],
+                "temperature": temperature,
+                "stream": True,
+            }
+            headers = {
+                "Content-Type": "application/json",
+                "x-api-key": key,
+                "anthropic-version": CLAUDE_VERSION,
+                "User-Agent": USER_AGENT,
+            }
+        else:
+            body = {
+                "model": mdl,
+                "messages": messages,
+                "temperature": temperature,
+                "stream": True,
+            }
+            headers = {
+                "Content-Type": "application/json",
+                "Authorization": "Bearer " + key,
+                "User-Agent": USER_AGENT,
+            }
+        payload = json.dumps(body).encode("utf-8")
+        last_exc = None
+        for _attempt in range(2):
+            req = urllib.request.Request(
+                url, data=payload, headers=headers, method="POST"
+            )
+            try:
+                return urllib.request.urlopen(req, timeout=timeout)
+            except Exception as e:  # noqa: BLE001 - retry / fall through
+                last_exc = e
+                if "tool" in _error_detail(e).lower():
+                    continue
+                raise
+        raise last_exc
+
+    try:
+        return _open_one(models[0])
+    except Exception as e:  # noqa: BLE001 - grok-beta fallback on 404
+        if provider == "grok" and len(models) > 1 and _is_model_not_found(e):
+            return _open_one(models[1])
+        raise
+
+
+def _iter_stream_text(resp, kind):
+    """Yield plain-text chunks from an open provider stream.
+
+    OpenAI-style SSE: data: {"choices": [{"delta": {"content": "..."}}]}
+    ending with data: [DONE]. Anthropic SSE: event content_block_delta
+    with data: {"type": "content_block_delta", "delta": {"type":
+    "text_delta", "text": "..."}}. All other lines/events are ignored,
+    so the client still receives plain text exactly as before."""
+    while True:
+        line = resp.readline()
+        if not line:
+            break
+        text = line.decode("utf-8", "ignore").strip()
+        if not text.startswith("data:"):
+            continue
+        data_str = text[5:].strip()
+        if data_str == "[DONE]":
+            break
+        try:
+            chunk = json.loads(data_str)
+        except json.JSONDecodeError:
+            continue
+        if kind == "anthropic":
+            delta = chunk.get("delta") or {}
+            if chunk.get("type") == "content_block_delta" and delta.get("type") == "text_delta":
+                piece = delta.get("text")
+                if piece:
+                    yield piece
+        else:
+            delta = (chunk.get("choices") or [{}])[0].get("delta", {}).get("content")
+            if delta:
+                yield delta
+
 MAX_MSG = 4000  # characters per message
-MAX_HISTORY = 20  # last N messages kept
+MAX_HISTORY = 8  # last N messages kept (trimmed from 20 to save tokens)
 RATE_LIMIT = 20  # requests per window, per IP
 RATE_WINDOW = 60  # seconds
 
@@ -72,7 +383,7 @@ def clean_message(message):
 
 
 # ---- Live web search grounding (Nov 2026) ----
-# Groq's model knowledge ends in 2024, so when a question needs current
+# The models' knowledge ends in 2024, so when a question needs current
 # info we fetch fresh snippets and inject them into the system prompt.
 # Fail-open: any search error just means no grounding (old behaviour).
 # Only the Python standard library is used (no new dependencies).
@@ -287,52 +598,39 @@ def _is_greeting(message):
     return bool(_GREETING_RE.match(message or ""))
 
 
-def _translate_query(message, groq_key, deadline):
+def _translate_query(message, deadline, groq_key=None):
     """Convert a non-English user question into a short English web
-    search query (4-6 words) with one fast Groq call. Returns '' on any
-    failure — the caller falls back to the map / stripped query. Tavily
-    works poorly on raw Urdu script, so this runs before Tavily whenever
-    the map has no English query for the question."""
-    if not groq_key or not re.search(r"[\u0600-\u06FF]", message or ""):
+    search query (4-6 words) with one fast call through the same
+    4-tier fallback chain (first available provider wins). Returns ''
+    on any failure — the caller falls back to the map / stripped query.
+    If no provider key is set, the tier chain is skipped directly and
+    '' is returned; a translation failure never breaks the main call.
+    Tavily works poorly on raw Urdu script, so this runs before Tavily
+    whenever the map has no English query for the question.
+    `groq_key` is kept only for backward compatibility and is ignored:
+    the tier chain reads the env vars itself."""
+    if not re.search(r"[\u0600-\u06FF]", message or ""):
         return ""
-    body = json.dumps(
+    if not _any_llm_key_set():
+        return ""  # no provider key: skip translation entirely
+    messages = [
         {
-            "model": os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b"),
-            "messages": [
-                {
-                    "role": "user",
-                    "content": (
-                        "Convert this user question into a short English "
-                        "web search query of 4-6 words. Reply with ONLY "
-                        "the query, no explanation, no quotes.\nQuestion: "
-                        + (message or "")[:300]
-                    ),
-                }
-            ],
-            "temperature": 0,
-            # gpt-oss-20b is a reasoning model: with max_tokens=40 the
-            # reply is all reasoning and content comes back empty, so
-            # give it room (200) and keep reasoning short (low).
-            "reasoning_effort": "low",
-            "max_tokens": 200,
+            "role": "user",
+            "content": (
+                "Convert this user question into a short English "
+                "web search query of 4-6 words. Reply with ONLY "
+                "the query, no explanation, no quotes.\nQuestion: "
+                + (message or "")[:300]
+            ),
         }
-    ).encode("utf-8")
-    req = urllib.request.Request(
-        GROQ_URL,
-        data=body,
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": "Bearer " + groq_key,
-            "User-Agent": USER_AGENT,
-        },
-        method="POST",
-    )
+    ]
     try:
-        with urllib.request.urlopen(
-            req, timeout=min(2.0, _time_left(deadline))
-        ) as resp:
-            out = json.loads(resp.read())
-        q = (out["choices"][0]["message"]["content"] or "").strip()
+        answer, _provider, _tier, _detail = _chat_with_fallback(
+            messages, 0, timeout=min(2.0, _time_left(deadline))
+        )
+        if not answer:
+            return ""
+        q = answer.strip()
         q = q.strip("\"'").rstrip("?.").split("\n")[0].strip()
         return q[:100] if q else ""
     except Exception:
@@ -352,10 +650,12 @@ def _grounding_block(message, history=None, groq_key=None):
     question as the search query.
 
     The search query sent to Tavily is ALWAYS English: the map covers the
-    top entities; otherwise one fast Groq call translates the Urdu/Roman
-    Urdu question into a 4-6 word English query; otherwise the stripped
-    query + ' current 2026'. Raw Urdu queries return thin/confused Tavily
-    results (once matched a random namesake on LinkedIn).
+    top entities; otherwise one fast call through the 4-tier fallback
+    chain translates the Urdu/Roman Urdu question into a 4-6 word
+    English query (skipped when no provider key is set); otherwise the
+    stripped query + ' current 2026'. Raw Urdu queries return
+    thin/confused Tavily results (once matched a random namesake on
+    LinkedIn).
 
     `source` is 'tavily' | 'news' | 'wiki' | 'none'; /api/chat returns it
     as `grounding_source`, plus `tavily_key_loaded` (bool, never the key)
@@ -387,11 +687,13 @@ def _grounding_block(message, history=None, groq_key=None):
     query_used = None
     search_q = _search_query(query)
     has_urdu = bool(re.search(r"[\u0600-\u06FF]", search_q))
-    # Best English query: map first, else one fast Groq translation.
+    # Best English query: map first, else one fast translation via the
+    # tier chain (first available provider; skipped if no key is set).
+    # `groq_key` is ignored — the tier chain reads the env vars itself.
     eng = _english_news_query(query)
     translated = ""
-    if not eng and has_urdu and groq_key:
-        translated = _translate_query(query, groq_key, deadline)
+    if not eng and has_urdu:
+        translated = _translate_query(query, deadline)
     search_en = eng or translated or None
     tavily_q = search_en or (search_q + " current 2026" if has_urdu else search_q)
     news_q = search_en or search_q
@@ -518,22 +820,22 @@ class handler(BaseHTTPRequestHandler):
             if not message:
                 return self._send_json(400, {"detail": "message is required"})
 
-            key = os.environ.get("GROQ_API_KEY", "").strip()
-            if not key:
+            if not _any_llm_key_set():
                 return self._send_json(
                     500,
                     {
                         "detail": (
-                            "GROQ_API_KEY is not set on the server. "
-                            "Add it in Vercel Settings -> Environment Variables, "
-                            "then redeploy."
+                            "No LLM API key is set on the server. "
+                            "Add GEMINI_API_KEY, GROQ_API_KEY, XAI_API_KEY "
+                            "or ANTHROPIC_API_KEY in Vercel Settings -> "
+                            "Environment Variables, then redeploy."
                         )
                     },
                 )
 
             system = data.get("system") or DEFAULT_SYSTEM
             hist = clean_history(data.get("history"))
-            ground, _, _ = _grounding_block(message, hist, key)
+            ground, _, _ = _grounding_block(message, hist)
             if ground:
                 system += ground
             else:
@@ -555,82 +857,57 @@ class handler(BaseHTTPRequestHandler):
                 + hist_for_llm
                 + [{"role": "user", "content": message}]
             )
-            payload = json.dumps(
-                {
-                    "model": os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b"),
-                    "messages": messages,
-                    # Grounded answers are factual: low temperature keeps
-                    # names/dates spelled exactly as in the live results
-                    # (at 0.7 the model sometimes garbled 'Shehbaz Sharif'
-                    # into 'شیباز اشرف' / 'شیحباز').
-                    "temperature": 0.3 if ground else 0.7,
-                    "stream": True,
-                }
-            ).encode("utf-8")
-            req = urllib.request.Request(
-                GROQ_URL,
-                data=payload,
-                headers={
-                    "Content-Type": "application/json",
-                    "Authorization": "Bearer " + key,
-                    "User-Agent": USER_AGENT,
-                },
-                method="POST",
-            )
-            # Groq's gpt-oss model sometimes answers a plain chat call
-            # with a tool call instead of text ('Tool choice is none, but
-            # model called a tool', HTTP 400) — retry once; the retry
-            # almost always returns a normal stream.
+            # Grounded answers are factual: low temperature keeps
+            # names/dates spelled exactly as in the live results
+            # (at 0.7 the model sometimes garbled 'Shehbaz Sharif'
+            # into 'شیباز اشرف' / 'شیحباز').
+            temperature = 0.3 if ground else 0.7
+            # 4-tier fallback: try each tier's streaming request in
+            # order. Headers go out only after a tier accepts, so a
+            # failed tier still falls through to the next tier before
+            # any body is sent. The body stays plain-text chunks
+            # exactly as before; provider/tier ride in headers.
             resp = None
-            detail = None
-            for _attempt in range(2):
+            resp_kind = "openai"
+            resp_provider = None
+            resp_tier = None
+            detail = "No LLM API key is set on the server."
+            for provider, tier, key_env, model, url, kind in _tiers():
+                tier_key = os.environ.get(key_env, "").strip()
+                if not tier_key:
+                    continue  # missing/empty key: skip to next tier
                 try:
-                    resp = urllib.request.urlopen(req, timeout=60)
+                    resp = _open_stream_tier(
+                        provider, tier_key, model, url, kind,
+                        messages, temperature, timeout=60,
+                    )
+                    resp_kind = kind
+                    resp_provider = provider
+                    resp_tier = tier
                     break
-                except urllib.error.HTTPError as e:
-                    try:
-                        err = json.loads(e.read())
-                        detail = err.get("error", {}).get("message", str(e))
-                    except Exception:
-                        detail = str(e)
-                    if "tool" not in detail.lower():
-                        break
+                except Exception as e:  # noqa: BLE001 - next tier
+                    detail = _error_detail(e)
+                    resp = None
+                    continue
             if resp is None:
                 return self._send_json(500, {"detail": detail})
 
-            # Headers go out only after Groq accepted the request, so a
-            # provider error above still comes back as JSON, not a half
-            # open text stream.
+            # Headers go out only after the chosen provider accepted
+            # the request, so a provider error above still comes back
+            # as JSON, not a half open text stream.
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Methods", "POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type")
             self.send_header("Cache-Control", "no-cache, no-transform")
+            self.send_header("X-Airah-Provider", resp_provider or "")
+            self.send_header("X-Airah-Tier", str(resp_tier or ""))
             self.end_headers()
             try:
-                while True:
-                    line = resp.readline()
-                    if not line:
-                        break
-                    text = line.decode("utf-8", "ignore").strip()
-                    if not text.startswith("data:"):
-                        continue
-                    data_str = text[5:].strip()
-                    if data_str == "[DONE]":
-                        break
-                    try:
-                        chunk = json.loads(data_str)
-                    except json.JSONDecodeError:
-                        continue
-                    delta = (
-                        (chunk.get("choices") or [{}])[0]
-                        .get("delta", {})
-                        .get("content")
-                    )
-                    if delta:
-                        self.wfile.write(delta.encode("utf-8"))
-                        self.wfile.flush()
+                for piece in _iter_stream_text(resp, resp_kind):
+                    self.wfile.write(piece.encode("utf-8"))
+                    self.wfile.flush()
             finally:
                 resp.close()
         except Exception as e:  # noqa: BLE001 - surface as JSON, never crash
