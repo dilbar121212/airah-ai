@@ -20,8 +20,10 @@ it falls back to the top Google News stories for the region, so the
 Trends tab is never blank (never fabricated trends).
 
 Only the Python standard library is used. Responses carry
-Cache-Control s-maxage=600 so Vercel caches them for 10 minutes, and a
-stale in-memory copy is served when Google rate-limits (HTTP 429).
+Cache-Control: no-store, no-cache, must-revalidate, max-age=0 —
+nothing is cached anywhere. Items are sorted newest-first by pubDate
+and anything older than 48 hours is dropped, so the feed never serves
+yesterday's news as today's.
 """
 
 import gzip
@@ -30,6 +32,7 @@ import json
 import os
 import re
 import time
+from datetime import datetime, timezone
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -43,9 +46,6 @@ USER_AGENT = (
 )
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 NEWS_BASE = "https://news.google.com/rss"
-CACHE_TTL = 600  # seconds
-
-_cache = {}  # key -> (expires_at, payload)
 
 
 def fetch_text(url, timeout=20):
@@ -168,27 +168,55 @@ def google_news_url(query=None, hl="en", gl="US"):
     )
 
 
+def _parse_time(s):
+    """Epoch seconds for an RSS pubDate or an ISO createdAt; 0 when the
+    value is missing or unparseable (such items are kept, never dropped
+    on a parse failure)."""
+    if not s:
+        return 0
+    try:
+        from email.utils import parsedate_to_datetime
+
+        dt = parsedate_to_datetime(str(s).strip())
+        if dt is None:
+            return 0
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        pass
+    try:
+        dt = datetime.fromisoformat(str(s).strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return 0
+
+
 def feed_urls(cat, city):
-    """(list of RSS urls, region) for one category."""
+    """(list of RSS urls, region) for one category. All feeds are PK
+    (Urdu hl=ur&gl=PK&ceid=PK:ur, English hl=en&gl=PK&ceid=PK:en) so
+    the news is Pakistan's, not the US edition's."""
     if cat == "local":
         city = city or "Karachi"
         return [
             google_news_url(city, "ur", "PK"),
-            google_news_url(city, "en", "US"),
+            google_news_url(city, "en", "PK"),
         ], "local"
     if cat == "pakistan":
         return [
             google_news_url("Pakistan", "ur", "PK"),
-            google_news_url("Pakistan", "en", "US"),
+            google_news_url("Pakistan", "en", "PK"),
         ], "pakistan"
     if cat == "world":
-        return [google_news_url(None, "en", "US")], "world"
+        return [google_news_url(None, "en", "PK")], "world"
     if cat in ("technology", "sports", "business"):
         return [
-            google_news_url(cat, "en", "US"),
+            google_news_url(cat, "en", "PK"),
             google_news_url(cat, "ur", "PK"),
         ], "world"
-    return [google_news_url(None, "en", "US")], "world"
+    return [google_news_url(None, "en", "PK")], "world"
 
 
 def translate_batch(items, debug=None):
@@ -443,7 +471,9 @@ class handler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        self.send_header("Cache-Control", "public, s-maxage=600")
+        self.send_header(
+            "Cache-Control", "no-store, no-cache, must-revalidate, max-age=0"
+        )
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -460,12 +490,6 @@ class handler(BaseHTTPRequestHandler):
             debug = {} if qs.get("debug") else None
 
             if cat == "trends":
-                key = "trends:" + geo
-                now = time.time()
-                if key in _cache and _cache[key][0] > now:
-                    payload = dict(_cache[key][1])
-                    payload["cached"] = True
-                    return self._send(200, payload)
                 available, trends, note = fetch_trends(geo)
                 if available and trends:
                     tkey = os.environ.get("GROQ_API_KEY", "").strip()
@@ -484,10 +508,8 @@ class handler(BaseHTTPRequestHandler):
                     "cached": False,
                     "stale": False,
                 }
-                _cache[key] = (now + CACHE_TTL, payload)
                 return self._send(200, payload)
 
-            key = "news:%s:%s" % (cat, city)
             now = time.time()
             urls, region = feed_urls(cat, city)
             raw_items = []
@@ -510,13 +532,18 @@ class handler(BaseHTTPRequestHandler):
                 items.append(it)
             # Ahmed's own Apna City News stories first, then Google News.
             items = fetch_apna_city_news(cat) + items
+            # Newest first by pubDate, and nothing older than 48 hours:
+            # the feed must never serve yesterday's news as today's.
+            fresh = []
+            for it in items:
+                ts = _parse_time(it.get("time"))
+                if ts and ts < now - 48 * 3600:
+                    continue
+                fresh.append((ts, it))
+            fresh.sort(key=lambda p: p[0], reverse=True)
+            items = [it for _, it in fresh]
             items = items[:12]
             if not items:
-                if key in _cache and _cache[key][0] > now - 3600:
-                    payload = dict(_cache[key][1])
-                    payload["stale"] = True
-                    payload["cached"] = True
-                    return self._send(200, payload)
                 return self._send(
                     502,
                     {
@@ -562,7 +589,6 @@ class handler(BaseHTTPRequestHandler):
             }
             if debug is not None:
                 payload["debug"] = debug
-            _cache[key] = (now + CACHE_TTL, payload)
             return self._send(200, payload)
         except Exception as e:  # noqa: BLE001 - surface as JSON, never crash
             return self._send(500, {"detail": str(e)})
