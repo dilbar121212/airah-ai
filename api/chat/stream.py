@@ -18,7 +18,7 @@ fail-open without env vars); over the limit the endpoint answers 429
 with {"detail": "rate_limited"}.
 
 4-tier sequential LLM fallback (Dec 2026) — same chain as /api/chat:
-Gemini (GEMINI_API_KEY, gemini-2.5-flash, native generateContent) ->
+Gemini (GEMINI_API_KEY, gemini-3.5-flash-lite, native generateContent) ->
 Groq (GROQ_API_KEY, openai/gpt-oss-20b) -> OpenRouter
 (OPENROUTER_API_KEY, meta-llama/llama-3.3-70b-instruct:free,
 then openrouter/free) -> Anthropic Claude (ANTHROPIC_API_KEY,
@@ -64,9 +64,12 @@ GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 # so it is no longer used.
 GEMINI_URL = (
     "https://generativelanguage.googleapis.com/v1beta/models/"
-    "gemini-2.5-flash:generateContent"
+    "gemini-3.5-flash-lite:generateContent"
 )
-GEMINI_MODEL = "gemini-2.5-flash"
+# NOTE (2026-12-02): gemini-2.5-flash is retired for NEW API keys
+# (404 "no longer available to new users"); Google recommends
+# gemini-3.5-flash-lite — verified working with the fresh key.
+GEMINI_MODEL = "gemini-3.5-flash-lite"
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 # OpenRouter primary model per owner's spec; if it is busy / not free,
 # the chain falls back to the free router model below.
