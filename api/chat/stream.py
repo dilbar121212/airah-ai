@@ -19,9 +19,10 @@ with {"detail": "rate_limited"}.
 
 4-tier sequential LLM fallback (Dec 2026) — same chain as /api/chat:
 Gemini (GEMINI_API_KEY, gemini-2.5-flash, native generateContent) ->
-OpenRouter (OPENROUTER_API_KEY, meta-llama/llama-3.3-70b-instruct:free,
-then openrouter/free) -> Groq (GROQ_API_KEY, openai/gpt-oss-20b) ->
-Anthropic Claude (ANTHROPIC_API_KEY, claude-3-5-haiku-latest,
+Groq (GROQ_API_KEY, openai/gpt-oss-20b) -> OpenRouter
+(OPENROUTER_API_KEY, meta-llama/llama-3.3-70b-instruct:free,
+then openrouter/free) -> Anthropic Claude (ANTHROPIC_API_KEY,
+claude-3-5-haiku-latest,
 max_tokens 750, paid, ONLY if Tiers 1-3 all fail). A tier is skipped
 entirely when its API key env var is missing/empty. Every provider
 failure is logged to stderr with the exact error (Vercel Logs).
@@ -108,29 +109,32 @@ DEFAULT_SYSTEM = (
 def _tiers():
     """Ordered tier specs: (provider, tier, key_env, model, url, kind).
 
-    4-tier sequential fallback (Dec 2026, owner's spec):
-      1 Gemini (native generateContent) -> 2 OpenRouter
-      (llama-3.3-70b-instruct:free, then openrouter/free) -> 3 Groq
-      (openai/gpt-oss-20b) -> 4 Claude (paid, ONLY if 1-3 all fail).
+    4-tier sequential fallback (Dec 2026, owner's spec, updated
+    2026-12-02: Groq moved to tier 2 for better Urdu — OpenRouter's
+    Urdu was weaker):
+      1 Gemini (native generateContent) -> 2 Groq
+      (openai/gpt-oss-20b) -> 3 OpenRouter
+      (llama-3.3-70b-instruct:free, then openrouter/free) -> 4 Claude
+      (paid, ONLY if 1-3 all fail).
     NOTE: llama-3.3-70b-versatile is RETIRED — Groq removed it on
     16 Aug 2026 and it returns HTTP 404 (proven live). Do NOT use it
     for Groq; the working Groq model is openai/gpt-oss-20b."""
     return [
         ("gemini", 1, "GEMINI_API_KEY", GEMINI_MODEL, GEMINI_URL, "gemini"),
         (
-            "openrouter",
-            2,
-            "OPENROUTER_API_KEY",
-            OPENROUTER_MODEL_PRIMARY,
-            OPENROUTER_URL,
-            "openai",
-        ),
-        (
             "groq",
-            3,
+            2,
             "GROQ_API_KEY",
             os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b"),
             GROQ_URL,
+            "openai",
+        ),
+        (
+            "openrouter",
+            3,
+            "OPENROUTER_API_KEY",
+            OPENROUTER_MODEL_PRIMARY,
+            OPENROUTER_URL,
             "openai",
         ),
         ("claude", 4, "ANTHROPIC_API_KEY", CLAUDE_MODEL, CLAUDE_URL, "anthropic"),
