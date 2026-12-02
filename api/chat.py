@@ -376,7 +376,7 @@ WIKI_UA = "AirahAI/1.0 (contact: silkylineai@gmail.com)"
 TAVILY_URL = "https://api.tavily.com/search"
 
 
-def _tavily_snippets(query, key, deadline):
+def _tavily_snippets(query, key, deadline, time_range=None):
     """Live results from the Tavily Search API (free Researcher plan:
     1,000 credits/month, no card; basic search = 1 credit). Returns
     (answer, [(title, snippet, date)]) — ('', []) on any failure (bad
@@ -386,14 +386,17 @@ def _tavily_snippets(query, key, deadline):
     Shehbaz Sharif.') — it settles the question in one sentence, which
     is what the model needs when the user's message names two different
     people and the snippets alone are too thin to adjudicate."""
-    body = json.dumps(
-        {
-            "query": query[:300],
-            "search_depth": "basic",
-            "max_results": 5,
-            "include_answer": True,
-        }
-    ).encode("utf-8")
+    payload = {
+        "query": query[:300],
+        "search_depth": "basic",
+        "max_results": 5,
+        "include_answer": True,
+    }
+    if time_range:
+        # "where is X now" questions: only last-month results, so an old
+        # arrest item cannot beat the person's current location.
+        payload["time_range"] = time_range
+    body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         TAVILY_URL,
         data=body,
@@ -435,11 +438,15 @@ def _search_query(message):
     ('Who is the current Prime Minister of Pakistan?' ->
     'current Prime Minister of Pakistan')."""
     q = message or ""
+    # Multi-word question phrases go BEFORE the single-word strippers:
+    # "\bhai\b" used to run first and turn "kahan hai" into a leftover
+    # "kahan", so Tavily got the weak query "Imran Khan kahan".
     for pat in (
         r"who is", r"what is", r"where is", r"where are", r"tell me",
         r"can you tell me", r"please",
-        r"mujhe", r"batao", r"bata", r"yeh", r"\bye\b", r"\bhai\b", r"\bkya\b",
-        r"kon hai", r"kaun hai", r"kahan hai", r"kahan hain", r"kidhar",
+        r"mujhe", r"batao", r"bata", r"yeh", r"\bye\b",
+        r"kon hai", r"kaun hai", r"kahan hain", r"kahan hai", r"kidhar",
+        r"\bhai\b", r"\bkya\b",
         r"مجھے", r"یہ", r"بتاؤ", r"بتائو", r"کون ہے", r"کیا ہے", r"\bہے\b",
         r"کہاں", r"کدھر", r"\bہیں\b", r"ٹائم", r"\bاس\b", r"اچھا",
         r"کہ", r"\bوہ\b", r"\bنام\b", r"\?", r"؟",
@@ -604,6 +611,19 @@ def _translate_query(message, deadline, groq_key=None):
         return ""
 
 
+def _is_where_is(message):
+    """True for 'where is X now' questions (Latin, Roman Urdu, Urdu
+    script) — those get last-month Tavily results, so an old arrest item
+    cannot beat the person's current location."""
+    return bool(
+        re.search(
+            r"\b(where is|where are|kahan|kidhar)\b|کہاں|کدھر",
+            message or "",
+            re.IGNORECASE,
+        )
+    )
+
+
 def _grounding_block(message, history=None, groq_key=None):
     """Fresh-context block for the system prompt + (source, query used),
     as (block, source, query) — ('', 'none', None) when no grounding ran.
@@ -663,13 +683,19 @@ def _grounding_block(message, history=None, groq_key=None):
         translated = _translate_query(query, deadline)
     search_en = eng or translated or None
     tavily_q = search_en or (search_q + " current 2026" if has_urdu else search_q)
+    where_is = _is_where_is(query)
+    if where_is and "current 2026" not in tavily_q:
+        tavily_q += " current 2026"
     news_q = search_en or search_q
     # 1. Tavily first when its key is set (direct answer + best
     #    snippets, 1 free credit per search). Any failure falls through
     #    to the free RSS sources.
     tavily_key = os.environ.get("TAVILY_API_KEY", "").strip()
     tavily_answer, tavily = (
-        _tavily_snippets(tavily_q, tavily_key, deadline)
+        _tavily_snippets(
+            tavily_q, tavily_key, deadline,
+            time_range="month" if where_is else None,
+        )
         if tavily_key
         else ("", [])
     )
@@ -713,6 +739,9 @@ def _grounding_block(message, history=None, groq_key=None):
             "spelling (e.g. Shehbaz Sharif = شہباز شریف, Asif Ali Zardari = "
             "آصف علی زرداری). "
             "If the results conflict, prefer the most recent dated item.\n"
+            "For 'where is someone now' questions, answer with the person's "
+            "current location from the NEWEST dated item — never an old "
+            "arrest or custody item.\n"
             + "\n".join(lines) + "]"
         ),
         source,
