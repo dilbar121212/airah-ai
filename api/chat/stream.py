@@ -609,19 +609,44 @@ def _today_pk():
 
 # A bare greeting / thanks / farewell is the ONLY message that skips the
 # live search. Anything longer (a greeting + a question) is searched.
-_GREETING_RE = re.compile(
-    r"^\s*(salam|assalamu?\s+alaikum|aoa|hi+|hello+|hey+|adaab|"
-    r"shukriya|thanks?|thank\s+you|bye+|allah\s+hafiz|khuda\s+hafiz|"
-    r"good\s+(morning|afternoon|evening|night)|subah\s+bakhair|"
-    r"shab\s+bakhair|kya\s+haal\s+hai|kia\s+haal\s+hai|how\s+are\s+you)"
-    r"[\s.!?]*$",
-    re.IGNORECASE,
+# Token-based, so it also catches Urdu-script greetings and compound ones
+# the old regex missed ("ہائے کیا حال ہے ٹھیک ہو", "hi, kya haal hai,
+# theek ho") — those used to go through Tavily, and a trending-news
+# snippet (e.g. Imran Khan) leaked into the reply.
+_GREETING_WORDS = frozenset(
+    "salam salaam assalam assalamu alaikum waalaikum walaikum wassalam "
+    "aoa hi haaye haye hello hey adaab shukriya thanks thank you bye "
+    "allah hafiz khuda good morning afternoon evening night subah "
+    "bakhair shab kya kia haal hai hain theek ho aap tum kaise kaisa "
+    "kaisi kese aur sunao jee han how are".split()
+)
+_GREETING_WORDS_UR = frozenset(
+    "سلام وعلیکم السلام علیکم ہائے ہیلو کیا حال ہے ہیں ٹھیک ہو آپ تم "
+    "کیسے کیسی کیسا شکریہ خدا حافظ اللہ صبح بخیر شب اور سناؤ جی ہاں".split()
+)
+# At least one anchor must appear, so "theek ho" still counts but a bare
+# "kya hai" never does.
+_GREETING_ANCHORS = frozenset(
+    "salam salaam assalam alaikum aoa hi hello hey adaab haaye haye "
+    "shukriya thank thanks bye hafiz morning bakhair haal theek how "
+    "kaise kaisa kaisi sunao "
+    "سلام علیکم ہائے ہیلو شکریہ حافظ بخیر حال ٹھیک کیسے کیسا کیسی سناؤ".split()
 )
 
 
 def _is_greeting(message):
-    """True only for a bare greeting / thanks / farewell."""
-    return bool(_GREETING_RE.match(message or ""))
+    """True only for a bare greeting / thanks / farewell (Latin or Urdu
+    script, single or compound, e.g. 'hi, kya haal hai, theek ho')."""
+    text = (message or "").strip().lower()
+    if not text:
+        return False
+    words = re.sub(r"[^\w\u0600-\u06FF]+", " ", text).split()
+    if not 1 <= len(words) <= 8:
+        return False
+    allowed = _GREETING_WORDS | _GREETING_WORDS_UR
+    if any(w not in allowed for w in words):
+        return False
+    return any(w in _GREETING_ANCHORS for w in words)
 
 
 def _translate_query(message, deadline, groq_key=None):
@@ -759,7 +784,8 @@ def _grounding_block(message, history=None, groq_key=None):
         return "", "none", None
     return (
         (
-            "\n\n[LIVE CONTEXT — today is " + _today_pk() + " (Pakistan time).\n"
+            "\n\n[LIVE CONTEXT — today is " + _today_pk() + " (Pakistan time). "
+            "When the user asks for today's date or day, use exactly this date.\n"
             "You MUST answer directly using the LIVE WEB SEARCH RESULTS "
             "provided below. NEVER tell the user to 'check news websites or "
             "social media'. NEVER say your knowledge is limited to 2024. "
@@ -868,7 +894,11 @@ class handler(BaseHTTPRequestHandler):
             else:
                 # Even without live search, the model should know what day
                 # it is — otherwise it falls back to its 2024 cutoff line.
-                system += "\n\n[Today is " + _today_pk() + " (Pakistan time).]"
+                system += (
+                    "\n\n[Today is " + _today_pk() + " (Pakistan time). "
+                    "When the user asks for today's date or day, answer "
+                    "with exactly this date.]"
+                )
             # When live results are present, drop the model's own earlier
             # turns from the history sent to the LLM: a stale/wrong
             # assistant answer in history anchors the reply and beats the
