@@ -24,9 +24,9 @@ Every provider failure is logged to stderr with the exact error
 (Vercel Logs). NOTE: llama-3.3-70b-versatile is RETIRED (Groq removed
 it 16 Aug 2026, HTTP 404) — Groq runs openai/gpt-oss-20b instead.
   Tier 1 (Primary Free): Google Gemini, GEMINI_API_KEY,
-    model gemini-2.5-flash, NATIVE generateContent endpoint
+    model gemini-3.5-flash-lite, NATIVE generateContent endpoint
     https://generativelanguage.googleapis.com/v1beta/models/
-    gemini-2.5-flash:generateContent (key as ?key= query param).
+    gemini-3.5-flash-lite:generateContent (key as ?key= query param).
   Tier 2 (Fast Free Backup): Groq, GROQ_API_KEY,
     model openai/gpt-oss-20b (GROQ_MODEL env may override),
     https://api.groq.com/openai/v1/chat/completions
@@ -84,9 +84,12 @@ GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 # so it is no longer used.
 GEMINI_URL = (
     "https://generativelanguage.googleapis.com/v1beta/models/"
-    "gemini-2.5-flash:generateContent"
+    "gemini-3.5-flash-lite:generateContent"
 )
-GEMINI_MODEL = "gemini-2.5-flash"
+# NOTE (2026-12-02): gemini-2.5-flash is retired for NEW API keys
+# (404 "no longer available to new users"); Google recommends
+# gemini-3.5-flash-lite — verified working with the fresh key.
+GEMINI_MODEL = "gemini-3.5-flash-lite"
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 # OpenRouter primary model per owner's spec; if it is busy / not free,
 # the chain falls back to the free router model below.
