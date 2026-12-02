@@ -27,15 +27,15 @@ it 16 Aug 2026, HTTP 404) — Groq runs openai/gpt-oss-20b instead.
     model gemini-2.5-flash, NATIVE generateContent endpoint
     https://generativelanguage.googleapis.com/v1beta/models/
     gemini-2.5-flash:generateContent (key as ?key= query param).
-  Tier 2 (Free Backup): OpenRouter, OPENROUTER_API_KEY,
+  Tier 2 (Fast Free Backup): Groq, GROQ_API_KEY,
+    model openai/gpt-oss-20b (GROQ_MODEL env may override),
+    https://api.groq.com/openai/v1/chat/completions
+  Tier 3 (Free Backup): OpenRouter, OPENROUTER_API_KEY,
     model meta-llama/llama-3.3-70b-instruct:free, falling back to
     openrouter/free (free router that picks an available free model)
     on a 404 / busy model, OpenAI-compatible endpoint
     https://openrouter.ai/api/v1/chat/completions, with
     HTTP-Referer https://airah-ai.vercel.app and X-Title "Airah AI".
-  Tier 3 (Fast Free Backup): Groq, GROQ_API_KEY,
-    model openai/gpt-oss-20b (GROQ_MODEL env may override),
-    https://api.groq.com/openai/v1/chat/completions
   Tier 4 (Paid Safety Net, ONLY if Tiers 1-3 all fail): Anthropic
     Claude, ANTHROPIC_API_KEY, model claude-3-5-haiku-latest,
     max_tokens 750, https://api.anthropic.com/v1/messages
@@ -128,29 +128,32 @@ DEFAULT_SYSTEM = (
 def _tiers():
     """Ordered tier specs: (provider, tier, key_env, model, url, kind).
 
-    4-tier sequential fallback (Dec 2026, owner's spec):
-      1 Gemini (native generateContent) -> 2 OpenRouter
-      (llama-3.3-70b-instruct:free, then openrouter/free) -> 3 Groq
-      (openai/gpt-oss-20b) -> 4 Claude (paid, ONLY if 1-3 all fail).
+    4-tier sequential fallback (Dec 2026, owner's spec, updated
+    2026-12-02: Groq moved to tier 2 for better Urdu — OpenRouter's
+    Urdu was weaker):
+      1 Gemini (native generateContent) -> 2 Groq
+      (openai/gpt-oss-20b) -> 3 OpenRouter
+      (llama-3.3-70b-instruct:free, then openrouter/free) -> 4 Claude
+      (paid, ONLY if 1-3 all fail).
     NOTE: llama-3.3-70b-versatile is RETIRED — Groq removed it on
     16 Aug 2026 and it returns HTTP 404 (proven live). Do NOT use it
     for Groq; the working Groq model is openai/gpt-oss-20b."""
     return [
         ("gemini", 1, "GEMINI_API_KEY", GEMINI_MODEL, GEMINI_URL, "gemini"),
         (
-            "openrouter",
-            2,
-            "OPENROUTER_API_KEY",
-            OPENROUTER_MODEL_PRIMARY,
-            OPENROUTER_URL,
-            "openai",
-        ),
-        (
             "groq",
-            3,
+            2,
             "GROQ_API_KEY",
             os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b"),
             GROQ_URL,
+            "openai",
+        ),
+        (
+            "openrouter",
+            3,
+            "OPENROUTER_API_KEY",
+            OPENROUTER_MODEL_PRIMARY,
+            OPENROUTER_URL,
             "openai",
         ),
         ("claude", 4, "ANTHROPIC_API_KEY", CLAUDE_MODEL, CLAUDE_URL, "anthropic"),
@@ -1000,7 +1003,7 @@ class handler(BaseHTTPRequestHandler):
             # (at 0.7 the model sometimes garbled 'Shehbaz Sharif'
             # into 'شیباز اشرف' / 'شیحباز').
             temperature = 0.3 if ground else 0.7
-            # 4-tier fallback: Gemini -> OpenRouter -> Groq -> Claude (paid,
+            # 4-tier fallback: Gemini -> Groq -> OpenRouter -> Claude (paid,
             # only if the free tiers all fail). Response keeps the exact
             # {"answer": "..."} shape the frontend expects, with
             # "provider" and "tier" added alongside it.
