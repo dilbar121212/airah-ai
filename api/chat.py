@@ -15,33 +15,35 @@ UPSTASH_REDIS_REST_TOKEN are set in Vercel env vars, each IP is limited to
 {"detail": "rate_limited"}. Without those vars (or on any Upstash error)
 the check is skipped — fail-open, never blocks real users.
 
-5-tier sequential LLM fallback (Dec 2026) — paid Claude tokens are
+4-tier sequential LLM fallback (Dec 2026) — paid Claude tokens are
 ONLY used when all free tiers fail. Tiers are tried in order and the
 first tier that returns a successful answer wins; any failure (HTTP
 error, network error, empty answer, HTTP 429) moves to the next tier.
 A tier is skipped entirely when its API key env var is missing/empty.
+Every provider failure is logged to stderr with the exact error
+(Vercel Logs). NOTE: llama-3.3-70b-versatile is RETIRED (Groq removed
+it 16 Aug 2026, HTTP 404) — Groq runs openai/gpt-oss-20b instead.
   Tier 1 (Primary Free): Google Gemini, GEMINI_API_KEY,
-    model gemini-2.5-flash, OpenAI-compatible endpoint
-    https://generativelanguage.googleapis.com/v1beta/openai/chat/completions
-  Tier 2 (Fast Free Backup): Groq, GROQ_API_KEY,
-    model openai/gpt-oss-20b (GROQ_MODEL env may override),
-    https://api.groq.com/openai/v1/chat/completions
-  Tier 3 (Second Free Backup): xAI Grok, XAI_API_KEY,
-    model grok-2-latest (grok-beta only on a 404 model-not-found),
-    https://api.x.ai/v1/chat/completions
-  Tier 4 (Free Backup): OpenRouter, OPENROUTER_API_KEY,
-    model openrouter/free (free router that picks an available
-    free model), OpenAI-compatible endpoint
+    model gemini-2.5-flash, NATIVE generateContent endpoint
+    https://generativelanguage.googleapis.com/v1beta/models/
+    gemini-2.5-flash:generateContent (key as ?key= query param).
+  Tier 2 (Free Backup): OpenRouter, OPENROUTER_API_KEY,
+    model meta-llama/llama-3.3-70b-instruct:free, falling back to
+    openrouter/free (free router that picks an available free model)
+    on a 404 / busy model, OpenAI-compatible endpoint
     https://openrouter.ai/api/v1/chat/completions, with
     HTTP-Referer https://airah-ai.vercel.app and X-Title "Airah AI".
-  Tier 5 (Paid Safety Net, ONLY if Tiers 1-4 all fail): Anthropic
+  Tier 3 (Fast Free Backup): Groq, GROQ_API_KEY,
+    model openai/gpt-oss-20b (GROQ_MODEL env may override),
+    https://api.groq.com/openai/v1/chat/completions
+  Tier 4 (Paid Safety Net, ONLY if Tiers 1-3 all fail): Anthropic
     Claude, ANTHROPIC_API_KEY, model claude-3-5-haiku-latest,
     max_tokens 750, https://api.anthropic.com/v1/messages
     (Anthropic Messages API: system + messages, NOT OpenAI format).
 At least one key must be set in Vercel (Settings -> Environment
 Variables), then a redeploy. Never log or return any API key.
-The response includes "provider" (gemini|groq|grok|openrouter|claude) and
-"tier" (1-5) for the tier that answered.
+The response includes "provider" (gemini|openrouter|groq|claude) and
+"tier" (1-4) for the tier that answered.
 
 Live grounding (Nov 2026, strict rule): EVERY message except a bare
 greeting / thanks / farewell is searched first — no keyword filter
@@ -67,6 +69,7 @@ Only the Python standard library is used (no requirements.txt needed).
 import json
 import os
 import re
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -76,14 +79,18 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler
 
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+# Gemini uses the NATIVE generateContent API (key as ?key= query param).
+# The OpenAI-compatible endpoint failed silently with the owner's key,
+# so it is no longer used.
 GEMINI_URL = (
-    "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+    "https://generativelanguage.googleapis.com/v1beta/models/"
+    "gemini-2.5-flash:generateContent"
 )
 GEMINI_MODEL = "gemini-2.5-flash"
-XAI_URL = "https://api.x.ai/v1/chat/completions"
-XAI_MODEL = "grok-2-latest"
-XAI_MODEL_FALLBACK = "grok-beta"
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+# OpenRouter primary model per owner's spec; if it is busy / not free,
+# the chain falls back to the free router model below.
+OPENROUTER_MODEL_PRIMARY = "meta-llama/llama-3.3-70b-instruct:free"
 OPENROUTER_MODEL = "openrouter/free"
 OPENROUTER_REFERER = "https://airah-ai.vercel.app"
 OPENROUTER_TITLE = "Airah AI"
@@ -97,7 +104,12 @@ USER_AGENT = (
     "Chrome/120.0.0.0 Safari/537.36"
 )
 DEFAULT_SYSTEM = (
-    "You are Airah, a helpful multilingual personal AI assistant. "
+    "You are Airah, a female Pakistani AI assistant. "
+    "ALWAYS use feminine Urdu verbs (karti hun, rahi hun, karungi, "
+    "bata sakti hun — NEVER male gender like karta hun, raha hun, "
+    "karunga). "
+    "Never start your reply with 'ہائے!' or 'Hi!' — start directly "
+    "with the answer, or with 'Assalam-o-Alaikum'. "
     "Reply in the user's language. "
     "Use Pakistani Urdu only — never use Hindi words or Hindi phrasing "
     "(never write words like 'yadi', 'kripya', 'samay'). "
@@ -106,7 +118,7 @@ DEFAULT_SYSTEM = (
 )
 
 
-# ---- 5-tier sequential LLM fallback (Dec 2026) ----
+# ---- 4-tier sequential LLM fallback (Dec 2026) ----
 # Tiers are tried in order; the first tier that returns a non-empty
 # answer wins. Any failure (HTTP error, network error, empty answer,
 # HTTP 429) moves to the next tier. A tier whose API key env var is
@@ -114,27 +126,34 @@ DEFAULT_SYSTEM = (
 # paid) is only ever reached when Tiers 1-4 all fail or are skipped.
 # No API key is ever logged or returned.
 def _tiers():
-    """Ordered tier specs: (provider, tier, key_env, model, url, kind)."""
+    """Ordered tier specs: (provider, tier, key_env, model, url, kind).
+
+    4-tier sequential fallback (Dec 2026, owner's spec):
+      1 Gemini (native generateContent) -> 2 OpenRouter
+      (llama-3.3-70b-instruct:free, then openrouter/free) -> 3 Groq
+      (openai/gpt-oss-20b) -> 4 Claude (paid, ONLY if 1-3 all fail).
+    NOTE: llama-3.3-70b-versatile is RETIRED — Groq removed it on
+    16 Aug 2026 and it returns HTTP 404 (proven live). Do NOT use it
+    for Groq; the working Groq model is openai/gpt-oss-20b."""
     return [
-        ("gemini", 1, "GEMINI_API_KEY", GEMINI_MODEL, GEMINI_URL, "openai"),
+        ("gemini", 1, "GEMINI_API_KEY", GEMINI_MODEL, GEMINI_URL, "gemini"),
+        (
+            "openrouter",
+            2,
+            "OPENROUTER_API_KEY",
+            OPENROUTER_MODEL_PRIMARY,
+            OPENROUTER_URL,
+            "openai",
+        ),
         (
             "groq",
-            2,
+            3,
             "GROQ_API_KEY",
             os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b"),
             GROQ_URL,
             "openai",
         ),
-        ("grok", 3, "XAI_API_KEY", XAI_MODEL, XAI_URL, "openai"),
-        (
-            "openrouter",
-            4,
-            "OPENROUTER_API_KEY",
-            OPENROUTER_MODEL,
-            OPENROUTER_URL,
-            "openai",
-        ),
-        ("claude", 5, "ANTHROPIC_API_KEY", CLAUDE_MODEL, CLAUDE_URL, "anthropic"),
+        ("claude", 4, "ANTHROPIC_API_KEY", CLAUDE_MODEL, CLAUDE_URL, "anthropic"),
     ]
 
 
@@ -155,7 +174,7 @@ def _error_detail(exc):
 
 
 def _is_model_not_found(exc):
-    """True for a 404 / model-not-found error (xAI grok-beta fallback)."""
+    """True for a 404 / model-not-found error (OpenRouter model fallback)."""
     if isinstance(exc, urllib.error.HTTPError) and exc.code == 404:
         return True
     return "model" in _error_detail(exc).lower() and "not found" in _error_detail(exc).lower()
@@ -201,6 +220,49 @@ def _call_openai_tier(url, key, model, messages, temperature, timeout=60, extra_
                 continue
             raise
     raise last_exc
+
+def _call_gemini_tier(key, system, messages, temperature, timeout=60):
+    """One Gemini call via the native generateContent API (NOT the
+    OpenAI-compatible endpoint — that route failed silently with the
+    owner's key). `messages` are OpenAI-style; the system prompt goes
+    in systemInstruction and user/assistant turns become contents with
+    roles user/model. Returns the answer text; raises on any failure."""
+    contents = []
+    for m in messages:
+        role = m.get("role")
+        if role == "system":
+            continue
+        contents.append(
+            {
+                "role": "model" if role == "assistant" else "user",
+                "parts": [{"text": m.get("content") or ""}],
+            }
+        )
+    body = {
+        "systemInstruction": {"parts": [{"text": system or ""}]},
+        "contents": contents,
+        "generationConfig": {"temperature": temperature},
+    }
+    payload = json.dumps(body).encode("utf-8")
+    url = GEMINI_URL + "?key=" + urllib.parse.quote(key)
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        out = json.loads(resp.read())
+    parts = []
+    for cand in out.get("candidates") or []:
+        content = cand.get("content") or {}
+        for p in content.get("parts") or []:
+            if isinstance(p, dict) and p.get("text"):
+                parts.append(p["text"])
+    answer = "".join(parts).strip()
+    if not answer:
+        raise RuntimeError("empty answer from provider")
+    return answer
 
 
 def _call_claude_tier(key, system, messages, temperature, timeout=60):
@@ -269,32 +331,46 @@ def _chat_with_fallback(messages, temperature, timeout=60):
             if kind == "anthropic":
                 system, rest = _split_system(messages)
                 answer = _call_claude_tier(key, system, rest, temperature, timeout)
-            elif provider == "grok":
+            elif kind == "gemini":
+                system, rest = _split_system(messages)
+                answer = _call_gemini_tier(key, system, rest, temperature, timeout)
+            elif provider == "openrouter":
+                extra = {
+                    "HTTP-Referer": OPENROUTER_REFERER,
+                    "X-Title": OPENROUTER_TITLE,
+                }
                 try:
                     answer = _call_openai_tier(
-                        url, key, model, messages, temperature, timeout
+                        url, key, model, messages, temperature, timeout,
+                        extra_headers=extra,
                     )
-                except Exception as e:  # noqa: BLE001 - grok-beta fallback
+                except Exception as e:  # noqa: BLE001 - openrouter/free fallback
                     if _is_model_not_found(e):
+                        print(
+                            "Airah: openrouter primary model failed (%s); "
+                            "trying openrouter/free" % _error_detail(e),
+                            file=sys.stderr,
+                        )
                         answer = _call_openai_tier(
-                            url, key, XAI_MODEL_FALLBACK, messages, temperature, timeout
+                            url, key, OPENROUTER_MODEL, messages,
+                            temperature, timeout, extra_headers=extra,
                         )
                     else:
                         raise
             else:
-                extra = None
-                if provider == "openrouter":
-                    extra = {
-                        "HTTP-Referer": OPENROUTER_REFERER,
-                        "X-Title": OPENROUTER_TITLE,
-                    }
                 answer = _call_openai_tier(
-                    url, key, model, messages, temperature, timeout,
-                    extra_headers=extra,
+                    url, key, model, messages, temperature, timeout
                 )
             return answer, provider, tier, None
         except Exception as e:  # noqa: BLE001 - move to the next tier
             last_detail = _error_detail(e)
+            # Log the EXACT error to stderr (Vercel Logs show it) — no
+            # provider ever fails silently again.
+            print(
+                "Airah: provider %s (tier %d) failed: %s"
+                % (provider, tier, last_detail),
+                file=sys.stderr,
+            )
             continue
     return None, None, None, last_detail
 
@@ -529,6 +605,67 @@ def _wiki_snippets(message, deadline):
 def _today_pk():
     return datetime.now(timezone(timedelta(hours=5))).strftime("%A, %d %B %Y")
 
+def _now_pk():
+    """Current Pakistan time (UTC+5), e.g. 'Wednesday, 02 December 2026, 09:30 AM'."""
+    return datetime.now(timezone(timedelta(hours=5))).strftime(
+        "%A, %d %B %Y, %I:%M %p"
+    )
+
+
+_HIJRI_MONTHS_EN = [
+    "Muharram", "Safar", "Rabi al-Awwal", "Rabi al-Thani",
+    "Jumada al-Ula", "Jumada al-Thani", "Rajab", "Shaban",
+    "Ramadan", "Shawwal", "Dhul-Qadah", "Dhul-Hijjah",
+]
+_HIJRI_MONTHS_UR = [
+    "محرم", "صفر", "ربیع الاول", "ربیع الثانی",
+    "جمادی الاول", "جمادی الثانی", "رجب", "شعبان",
+    "رمضان", "شوال", "ذوالقعدہ", "ذوالحجہ",
+]
+
+
+def _hijri_pk():
+    """Today's Islamic (Hijri) date, tabular (Kuwaiti) algorithm, pure
+    stdlib. Verified: 2026-12-02 -> 21 Jumada al-Thani 1448 AH
+    (Pakistan's official date that day) and 2027-02-08 -> 1 Ramadan
+    1448 AH. Returns e.g. '21 Jumada al-Thani 1448 AH
+    (21 جمادی الثانی 1448ھ)'."""
+    now = datetime.now(timezone(timedelta(hours=5)))
+    y, m, d = now.year, now.month, now.day
+    a = (14 - m) // 12
+    y2 = y + 4800 - a
+    m2 = m + 12 * a - 3
+    jd = (
+        d + ((153 * m2 + 2) // 5) + 365 * y2
+        + y2 // 4 - y2 // 100 + y2 // 400 - 32045
+    )
+    l = jd - 1948440 + 10632
+    n = (l - 1) // 10631
+    l = l - 10631 * n + 354
+    j = ((10985 - l) // 5316) * ((50 * l) // 17719) + (l // 5670) * ((43 * l) // 15238)
+    l = l - ((30 - j) // 15) * ((17719 * j) // 50) - (j // 16) * ((15238 * j) // 43) + 29
+    im = (24 * l) // 709
+    idd = l - (709 * im) // 24
+    iy = 30 * n + j - 30
+    return "%d %s %d AH (%d %s %dھ)" % (
+        idd, _HIJRI_MONTHS_EN[im - 1], iy, idd, _HIJRI_MONTHS_UR[im - 1], iy,
+    )
+
+
+def _live_date_line():
+    """One authoritative line injected into every system prompt: live
+    PKT date + time and the Hijri date. The model must answer date
+    questions with exactly this, never from its own weights."""
+    return (
+        "Current Date & Time (Pakistan PKT): " + _now_pk() + ". "
+        "Islamic (Hijri) date today: " + _hijri_pk() + " (Pakistan, local "
+        "moon sighting; Saudi/Umm al-Qura may be one day ahead). "
+        "When the user asks for today's date, day or Islamic date, answer "
+        "with exactly this — never guess a date."
+    )
+
+
+
 
 # A bare greeting / thanks / farewell is the ONLY message that skips the
 # live search. Anything longer (a greeting + a question) is searched.
@@ -726,8 +863,9 @@ def _grounding_block(message, history=None, groq_key=None):
         return "", "none", None
     return (
         (
-            "\n\n[LIVE CONTEXT — today is " + _today_pk() + " (Pakistan time). "
-            "When the user asks for today's date or day, use exactly this date.\n"
+            "\n\n[LIVE CONTEXT — " + _live_date_line() + "\n"
+            "The Islamic date in this prompt is authoritative — do not "
+            "override it with a date from the search results.\n"
             "You MUST answer directly using the LIVE WEB SEARCH RESULTS "
             "provided below. NEVER tell the user to 'check news websites or "
             "social media'. NEVER say your knowledge is limited to 2024. "
@@ -823,8 +961,8 @@ class handler(BaseHTTPRequestHandler):
                     {
                         "detail": (
                             "No LLM API key is set on the server. "
-                            "Add GEMINI_API_KEY, GROQ_API_KEY, XAI_API_KEY, "
-                            "OPENROUTER_API_KEY or ANTHROPIC_API_KEY in "
+                            "Add GEMINI_API_KEY, OPENROUTER_API_KEY, "
+                            "GROQ_API_KEY or ANTHROPIC_API_KEY in "
                             "Vercel Settings -> "
                             "Environment Variables, then redeploy."
                         )
@@ -841,11 +979,7 @@ class handler(BaseHTTPRequestHandler):
             else:
                 # Even without live search, the model should know what day
                 # it is — otherwise it falls back to its 2024 cutoff line.
-                system += (
-                    "\n\n[Today is " + _today_pk() + " (Pakistan time). "
-                    "When the user asks for today's date or day, answer "
-                    "with exactly this date.]"
-                )
+                system += "\n\n[" + _live_date_line() + "]"
             # When live results are present, drop the model's own earlier
             # turns from the history sent to the LLM: a stale/wrong
             # assistant answer in history anchors the reply and beats the
@@ -866,7 +1000,7 @@ class handler(BaseHTTPRequestHandler):
             # (at 0.7 the model sometimes garbled 'Shehbaz Sharif'
             # into 'شیباز اشرف' / 'شیحباز').
             temperature = 0.3 if ground else 0.7
-            # 5-tier fallback: Gemini -> Groq -> Grok -> Claude (paid,
+            # 4-tier fallback: Gemini -> OpenRouter -> Groq -> Claude (paid,
             # only if the free tiers all fail). Response keeps the exact
             # {"answer": "..."} shape the frontend expects, with
             # "provider" and "tier" added alongside it.
