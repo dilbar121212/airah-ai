@@ -196,6 +196,13 @@ export default function AirahChat() {
               : <button className="send" aria-label="Send" disabled={!text.trim()} onClick={() => send()}><Send size={18} /></button>}
           </div>
           <small>Airah can make mistakes. Verify important information.</small>
+          <nav className="legal-links" aria-label="Legal and support">
+            <a href="/privacy-policy.html">Privacy Policy</a>
+            <span aria-hidden="true">·</span>
+            <a href="/terms.html">Terms of Service</a>
+            <span aria-hidden="true">·</span>
+            <a href="mailto:silkylineai@gmail.com">Contact</a>
+          </nav>
         </footer>
       </main>
     </div>
