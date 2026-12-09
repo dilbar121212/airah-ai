@@ -25,3 +25,8 @@
 }
 button:focus-visible,select:focus-visible,textarea:focus-visible{outline:3px solid #7aa2ff;outline-offset:2px}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+
+/* Legal & Support links (Softonic fix, Dec 2026) — visible in the footer under the composer */
+.legal-links{margin-top:10px;font-size:12px;display:flex;justify-content:center;gap:10px;flex-wrap:wrap}
+.legal-links a{color:#7de5ff;text-decoration:none}
+.legal-links a:hover{text-decoration:underline}
