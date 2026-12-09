@@ -30,3 +30,45 @@ button:focus-visible,select:focus-visible,textarea:focus-visible{outline:3px sol
 .legal-links{margin-top:10px;font-size:12px;display:flex;justify-content:center;gap:10px;flex-wrap:wrap}
 .legal-links a{color:#7de5ff;text-decoration:none}
 .legal-links a:hover{text-decoration:underline}
+
+/* --- Restored features (Dec 2026): Music / News / Weather tabs + voice --- */
+.ax-tabs{display:flex;gap:8px;align-items:center;padding:12px 5vw 0;flex-wrap:wrap}
+.ax-tab{display:inline-flex;align-items:center;gap:6px;padding:8px 14px;border-radius:999px;border:1px solid #25435f;background:#10243a;color:#b5c6d9;font:inherit;font-size:13px;cursor:pointer}
+.ax-tab.active{background:#12334e;color:#55dafa;border-color:#2b4b68}
+.ax-voice-toggle{margin-left:auto;display:inline-flex;align-items:center;gap:6px;padding:8px 12px;border-radius:999px;border:1px solid #25435f;background:transparent;color:#79dff5;font:inherit;font-size:12px;cursor:pointer}
+.ax-panel{align-self:flex-start;width:min(850px,100%);max-height:65vh;overflow:auto;text-align:left;padding:4px 2px}
+.ax-panel-title{display:flex;align-items:center;gap:8px;font-size:18px;margin:6px 0 14px}
+.ax-chips{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
+.ax-chip{display:inline-flex;align-items:center;gap:6px;padding:7px 13px;border-radius:999px;border:1px solid #25435f;background:#10243a;color:#c7d9e9;font:inherit;font-size:12px;cursor:pointer;text-decoration:none}
+.ax-chip.active{background:#12334e;color:#55dafa;border-color:#2b4b68}
+.ax-muted{color:#91a9c1;font-size:13px}
+.ax-err{color:#ff9a8a;font-size:13px}
+.ax-list-rows{display:flex;flex-direction:column;gap:8px}
+.ax-row{display:flex;align-items:center;gap:10px;background:#10263d;border:1px solid #25415c;border-radius:12px;padding:10px 12px}
+.ax-row img{border-radius:8px}
+.ax-row-text{flex:1;min-width:0}
+.ax-row-text b{display:block;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ax-row-text small{color:#7893ac;font-size:11px}
+.ax-play{width:34px;height:34px;flex-shrink:0;border-radius:50%;border:1px solid #31516d;background:#17334d;color:#83dff3;display:grid;place-items:center;cursor:pointer}
+.ax-play:disabled{opacity:.4;cursor:not-allowed}
+.ax-miniplayer{display:flex;align-items:center;gap:10px;padding:10px 5vw;background:#0b1c30;border-top:1px solid #1d3550}
+.ax-miniplayer audio{flex:1;min-width:0;height:36px}
+.ax-now-name{font-size:12px;color:#c7d9e9;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:180px}
+.ax-stop{display:inline-flex;align-items:center;gap:6px;padding:7px 12px;border-radius:999px;border:1px solid #25435f;background:#10243a;color:#c7d9e9;font:inherit;font-size:12px;cursor:pointer}
+.ax-news-list{display:flex;flex-direction:column;gap:10px}
+.ax-news-item{display:block;background:#10263d;border:1px solid #25415c;border-radius:12px;padding:12px 14px;color:#eaf3ff;text-decoration:none}
+.ax-news-item b{display:block;font-size:14px;line-height:1.5}
+.ax-news-item span{display:block;color:#91a9c1;font-size:12px;line-height:1.5;margin-top:6px}
+.ax-news-item small{display:block;color:#607d98;font-size:11px;margin-top:8px}
+.ax-wx-search{display:flex;gap:8px;margin-bottom:12px}
+.ax-wx-search input{flex:1;background:#10243a;border:1px solid #29445f;border-radius:10px;padding:10px 12px;color:#eaf3ff;font:inherit;font-size:13px;outline:0}
+.ax-wx-search button{display:inline-flex;align-items:center;gap:6px;padding:10px 14px;border-radius:10px;border:0;background:linear-gradient(135deg,#0b9ec5,#475bdb);color:#fff;font:inherit;font-size:13px;cursor:pointer}
+.ax-wx-now{background:#10263d;border:1px solid #25415c;border-radius:12px;padding:16px;margin-bottom:14px}
+.ax-wx-temp{font-size:30px;font-weight:700}
+.ax-wx h3{font-size:13px;color:#79dff5;margin:16px 0 8px}
+.ax-wx-row{display:flex;gap:8px;overflow-x:auto;padding-bottom:4px}
+.ax-wx-cell{flex:0 0 auto;min-width:74px;background:#10263d;border:1px solid #25415c;border-radius:10px;padding:10px;text-align:center;font-size:12px;display:flex;flex-direction:column;gap:4px}
+.ax-wx-cell b{font-size:13px}
+.ax-wx-cell small{color:#7893ac;font-size:10px}
+.ax-ext-apps{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
+@media(max-width:700px){.ax-tabs{padding:10px 12px 0}.ax-miniplayer{padding:10px 12px}.ax-panel{max-height:60vh}}
