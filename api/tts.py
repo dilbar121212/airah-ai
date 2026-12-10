@@ -26,6 +26,7 @@ Rules this endpoint enforces (Urdu voice fix, Nov 2026):
 
 import asyncio
 import json
+import os
 import re
 import time
 import urllib.error
